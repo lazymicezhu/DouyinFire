@@ -1,7 +1,6 @@
 """Browser safety contracts; these fixtures do not claim live-site compatibility."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import quote
@@ -10,6 +9,8 @@ import pytest
 
 from douyinfire.browser import (
     BrowserError,
+    DraftPresent,
+    TargetMissing,
     BrowserInterrupted,
     DouyinBrowser,
     DouyinDOMAdapter,
@@ -82,12 +83,8 @@ class FixtureElement:
     def evaluate(self, script):
         if script == DouyinDOMAdapter._EDITOR_TEXT:
             return self.text.replace("\ufeff", "")
-        if script == DouyinDOMAdapter._BUTTON_READY:
-            return self.attributes.get("handler_ready", False)
         if script == DouyinDOMAdapter._HEADER_TARGET:
             return self.attributes.get("react_target", {"type": 1, "direct_id": self.attributes.get("react_identity")})
-        if script == DouyinDOMAdapter._LIST_CONVERSATION:
-            return self.attributes.get("conversation")
         return self.attributes.get("react_identity")
 
 
@@ -121,15 +118,28 @@ class FixtureAdapter:
             "evidence": "fixture receipt, not a live Douyin receipt",
         }
         self.trigger_error = None
+        self.select_error = None
+        self.conversations = []
 
     def read_account(self, page):
         return self.account
 
-    def read_contact(self, page):
-        return self.contact
+    def session_account(self, page):
+        if self.account is None:
+            raise LoginRequired("fixture: not signed in")
+        return self.account
 
-    def open_conversation(self, page, identity):
+    def chat_ready(self, page):
+        return True
+
+    def scan_conversations(self, page):
+        return list(self.conversations)
+
+    def select_conversation(self, page, kind, identity):
         self.events.append("open")
+        if self.select_error:
+            error, self.select_error = self.select_error, None
+            raise error
 
     def conversation_identity(self, page):
         return self.active_identity
@@ -171,8 +181,6 @@ def send(browser, before_send=None, **overrides):
     values = dict(
         contact="old display name",
         message="hello",
-        screenshot_prefix="fixture",
-        profile_url="https://www.douyin.com/user/contact_a",
         identity="contact_a",
         before_send=before_send,
     )
@@ -204,25 +212,6 @@ def test_normalizes_profile_and_share_links():
     assert validate_contact_url("https://v.douyin.com/abc123/?from=copy") == "https://v.douyin.com/abc123/"
 
 
-def test_resolve_contact_rejects_external_redirect(browser):
-    browser.page.redirect = "https://evil.example/user/contact_a"
-    with pytest.raises(BrowserError, match="跳转"):
-        browser.resolve_contact("https://v.douyin.com/abc/")
-
-
-def test_resolve_contact_rejects_video_redirect(browser):
-    browser.page.redirect = "https://www.douyin.com/video/123"
-    with pytest.raises(BrowserError, match="用户主页"):
-        browser.resolve_contact("https://v.douyin.com/abc/")
-
-
-def test_shared_contact_resolves_to_stable_profile(browser):
-    browser.page.redirect = "https://www.douyin.com/user/contact_a?source=share"
-    assert browser.resolve_contact("https://v.douyin.com/abc/") == {
-        "identity": "contact_a", "name": "Renamed contact", "profile_url": "https://www.douyin.com/user/contact_a",
-    }
-
-
 def test_account_mismatch_stops_before_contact_or_send(browser):
     browser.adapter.account["identity"] = "account_b"
     with pytest.raises(LoginRequired):
@@ -234,7 +223,7 @@ def test_missing_login_has_bounded_wait(browser):
     browser.adapter.account = None
     with pytest.raises(LoginRequired):
         browser.verify_session()
-    assert browser.page.clock[0] == 20
+    assert browser.adapter.events == []
 
 
 def test_login_returns_verified_identity_without_terminal_or_shared_export(browser):
@@ -271,7 +260,7 @@ def test_login_keeps_challenge_window_available_until_timeout(browser):
 def test_visible_captcha_frame_requires_manual_verification(browser):
     browser.page.elements["iframe[src]"] = [FixtureElement(src="https://verify.douyin.com/captcha", title="安全验证")]
     with pytest.raises(LoginRequired):
-        browser.resolve_contact("https://www.douyin.com/user/contact_a")
+        browser.verify_session()
 
 
 def test_hidden_captcha_preload_does_not_block_a_valid_session(browser):
@@ -290,14 +279,14 @@ def test_wrong_conversation_cannot_send(browser):
     browser.adapter.active_identity = "contact_b"
     with pytest.raises(BrowserError, match="聊天对象"):
         send(browser)
-    assert browser.adapter.events == ["open"]
+    assert browser.adapter.events == ["open", "open", "open"]
 
 
 def test_durable_callback_precedes_send_and_success_requires_receipt(browser):
     receipt = send(browser, before_send=lambda: browser.adapter.events.append("ledger"))
     assert browser.adapter.events == ["open", "baseline", "prepare", "ledger", "send", "observe"]
     assert receipt["status"] == "confirmed"
-    assert browser.page.visits == ["https://www.douyin.com/jingxuan", "https://www.douyin.com/user/contact_a"]
+    assert browser.page.visits == ["https://www.douyin.com/chat"]
 
 
 def test_enter_without_receipt_is_uncertain(browser):
@@ -305,7 +294,7 @@ def test_enter_without_receipt_is_uncertain(browser):
     with pytest.raises(SendUncertain):
         send(browser)
     assert browser.adapter.events.count("send") == 1
-    assert browser.page.clock[0] == 15
+    assert browser.page.clock[0] == 20
 
 
 @pytest.mark.parametrize("receipt", [
@@ -397,14 +386,6 @@ def test_navigation_guard_blocks_external_top_level_pages(browser):
     assert browser._blocked_navigation
 
 
-def test_production_adapter_does_not_guess_a_conversation_from_a_nickname():
-    # Passing contract tests does not assert that real Douyin selectors exist.
-    page = FixturePage([0])
-    page.url = "https://www.douyin.com/user/contact_a"
-    with pytest.raises(UnsupportedPage):
-        DouyinDOMAdapter().open_conversation(page, "contact_a")
-
-
 def self_profile_fixture(browser):
     page = browser.page
     page.url = "https://www.douyin.com/"
@@ -459,7 +440,7 @@ def test_inconsistent_rendered_login_status_cannot_be_bound(browser):
 
 
 def test_production_editor_refuses_to_overwrite_existing_draft(browser):
-    selector = "[data-e2e='im-dialog'] [data-e2e='msg-input'] [contenteditable='true'][data-slate-editor]"
+    selector = DouyinDOMAdapter._EDITOR
     editor = FixtureElement(text="a draft written earlier")
     browser.page.elements[selector] = [editor]
     with pytest.raises(BrowserError, match="草稿"):
@@ -468,7 +449,7 @@ def test_production_editor_refuses_to_overwrite_existing_draft(browser):
 
 
 def test_observed_slate_editor_contract_accepts_empty_slate_marker(browser):
-    selector = "[data-e2e='im-dialog'] [data-e2e='msg-input'] [contenteditable='true'][data-slate-editor]"
+    selector = DouyinDOMAdapter._EDITOR
     editor = FixtureElement(text="\ufeff")
     browser.page.elements[selector] = [editor]
     DouyinDOMAdapter().prepare_message(browser.page, "hello\nsecond line")
@@ -476,7 +457,7 @@ def test_observed_slate_editor_contract_accepts_empty_slate_marker(browser):
 
 
 def test_matching_existing_draft_is_also_preserved_without_new_task_provenance(browser):
-    selector = "[data-e2e='im-dialog'] [data-e2e='msg-input'] [contenteditable='true'][data-slate-editor]"
+    selector = DouyinDOMAdapter._EDITOR
     editor = FixtureElement(text="hello")
     editor.fill = Mock(side_effect=AssertionError("matching draft must not be rewritten"))
     browser.page.elements[selector] = [editor]
@@ -516,7 +497,7 @@ def test_unidentified_extra_zero_width_character_does_not_pass_input_verificatio
 
 def test_duplicate_send_buttons_are_not_clicked(browser):
     buttons = [FixtureElement(), FixtureElement()]
-    browser.page.elements["[data-e2e='im-dialog'] [data-e2e='msg-input'] .e2e-send-msg-btn"] = buttons
+    browser.page.elements[DouyinDOMAdapter._SEND_BUTTON] = buttons
     adapter = production_conversation(browser.page)
     adapter.message_snapshot(browser.page)
     adapter.prepare_message(browser.page, "hello")
@@ -527,7 +508,7 @@ def test_duplicate_send_buttons_are_not_clicked(browser):
 
 def production_conversation(page):
     """Synthetic observations following real field names, never private values."""
-    page.url = "https://www.douyin.com/user/contact_a"
+    page.url = "https://www.douyin.com/chat"
     page.elements[DouyinDOMAdapter._HEADER] = [FixtureElement(react_identity="contact_a")]
     page.elements[DouyinDOMAdapter._EDITOR] = [FixtureElement()]
     page.elements[DouyinDOMAdapter._DIALOG + " .messageMessageBoxmessageBox"] = [{
@@ -538,109 +519,6 @@ def production_conversation(page):
         "app": {"user": {"isLogin": True, "statusCode": 0, "info": {"secUid": "account_a", "nickname": "Account A"}}},
     })))]
     return DouyinDOMAdapter()
-
-
-def test_profile_private_message_action_requires_matching_header(browser):
-    adapter = production_conversation(browser.page)
-    header = browser.page.elements.pop(adapter._HEADER)
-    button = FixtureElement(handler_ready=True)
-    button.click = Mock(side_effect=lambda **kwargs: browser.page.elements.__setitem__(adapter._HEADER, header))
-    browser.page.elements["[data-e2e='user-detail']"] = [button]
-    adapter.open_conversation(browser.page, "contact_a")
-    button.click.assert_called_once()
-
-
-def test_existing_verified_conversation_is_reused_without_any_click(browser):
-    adapter = production_conversation(browser.page)
-    button = FixtureElement(handler_ready=True)
-    browser.page.elements["[data-e2e='user-detail']"] = [button]
-    adapter.open_conversation(browser.page, "contact_a")
-    assert not getattr(button, "clicked", False)
-
-
-def test_private_message_button_waits_for_hydration_before_click(browser):
-    adapter = production_conversation(browser.page)
-    header = browser.page.elements.pop(adapter._HEADER)
-    button = FixtureElement()
-    button.evaluate = Mock(side_effect=lambda script: browser.page.clock[0] >= 0.6)
-    button.click = Mock(side_effect=lambda **kwargs: browser.page.elements.__setitem__(adapter._HEADER, header))
-    browser.page.elements["[data-e2e='user-detail']"] = [button]
-    adapter.open_conversation(browser.page, "contact_a")
-    button.click.assert_called_once()
-    assert 0.6 <= browser.page.clock[0] < 1
-
-
-def test_conversation_list_selects_stable_identity_without_using_names(browser):
-    adapter = production_conversation(browser.page)
-    entry = FixtureElement()
-    wrong = FixtureElement(text="same name", react_identity="contact_b")
-    target = FixtureElement(text="same name", react_identity="contact_a")
-    header = browser.page.elements.pop(adapter._HEADER)
-    target.click = Mock(side_effect=lambda **kwargs: browser.page.elements.__setitem__(adapter._HEADER, header))
-    browser.page.elements["[data-e2e='im-entry']"] = [entry]
-    browser.page.elements["[data-e2e='conversation-item']"] = [wrong, target]
-    adapter.open_conversation(browser.page, "contact_a")
-    assert entry.clicked
-    target.click.assert_called_once()
-    assert not getattr(wrong, "clicked", False)
-
-
-def test_duplicate_stable_identity_list_is_rejected(browser):
-    adapter = production_conversation(browser.page)
-    browser.page.elements.pop(adapter._HEADER)
-    browser.page.elements["[data-e2e='im-entry']"] = [FixtureElement()]
-    browser.page.elements["[data-e2e='conversation-item']"] = [
-        FixtureElement(react_identity="contact_a"), FixtureElement(react_identity="contact_a"),
-    ]
-    with pytest.raises(UnsupportedPage, match="重复"):
-        adapter.open_conversation(browser.page, "contact_a")
-
-
-def test_changed_header_stops_immediately_without_clicking(browser):
-    adapter = production_conversation(browser.page)
-    browser.page.elements["[data-e2e='user-detail']"] = [FixtureElement()]
-    browser.page.elements[adapter._HEADER] = [FixtureElement(react_identity="contact_b")]
-    with pytest.raises(BrowserError, match="聊天对象"):
-        adapter.open_conversation(browser.page, "contact_a")
-    assert browser.page.clock[0] == 0
-
-
-@pytest.mark.parametrize("dialog_visible", [False, True])
-def test_private_button_did_not_open_chat_falls_back_to_verified_list(browser, dialog_visible):
-    adapter = production_conversation(browser.page)
-    header = browser.page.elements.pop(adapter._HEADER)
-    button = FixtureElement(handler_ready=True)
-    entry = FixtureElement()
-    target = FixtureElement(react_identity="contact_a")
-    target.click = Mock(side_effect=lambda **kwargs: browser.page.elements.__setitem__(adapter._HEADER, header))
-    browser.page.elements["[data-e2e='user-detail']"] = [button]
-    browser.page.elements[adapter._DIALOG] = [FixtureElement(visible=dialog_visible)]
-    browser.page.elements["[data-e2e='im-entry']"] = [entry]
-    browser.page.elements["[data-e2e='conversation-item']"] = [target]
-    adapter.open_conversation(browser.page, "contact_a")
-    assert button.clicked
-    assert getattr(entry, "clicked", False) is not dialog_visible
-    target.click.assert_called_once()
-    assert 15 <= browser.page.clock[0] < 16
-
-
-def test_unhydrated_private_button_is_never_clicked(browser):
-    adapter = production_conversation(browser.page)
-    browser.page.elements.pop(adapter._HEADER)
-    button = FixtureElement(handler_ready=False)
-    browser.page.elements["[data-e2e='user-detail']"] = [button]
-    with pytest.raises(UnsupportedPage):
-        adapter.open_conversation(browser.page, "contact_a")
-    assert not getattr(button, "clicked", False)
-    assert 15 <= browser.page.clock[0] < 16
-
-
-def test_adapter_wait_is_cancellable(browser):
-    adapter = production_conversation(browser.page)
-    adapter._check_interrupted = Mock(side_effect=BrowserInterrupted("cancelled"))
-    browser.page.elements["[data-e2e='user-detail']"] = [FixtureElement()]
-    with pytest.raises(BrowserInterrupted):
-        adapter.open_conversation(browser.page, "contact_a")
 
 
 def test_missing_message_schema_fails_before_input(browser):
@@ -655,7 +533,7 @@ def ready_receipt(browser, monkeypatch):
     adapter = production_conversation(browser.page)
     before = adapter.message_snapshot(browser.page)
     adapter.prepare_message(browser.page, "hello")
-    browser.page.elements["[data-e2e='im-dialog'] [data-e2e='msg-input'] .e2e-send-msg-btn"] = [FixtureElement()]
+    browser.page.elements[DouyinDOMAdapter._SEND_BUTTON] = [FixtureElement()]
     monkeypatch.setattr("douyinfire.browser.time.time", lambda: 5.5)
     adapter.trigger_send(browser.page)
     new = {"server_id": "200", "client_id": "new-client", "server_status": 0,
@@ -704,7 +582,7 @@ def test_trigger_rechecks_recipient_and_draft_before_click(browser, changed):
     adapter.message_snapshot(browser.page)
     adapter.prepare_message(browser.page, "hello")
     button = FixtureElement()
-    browser.page.elements["[data-e2e='im-dialog'] [data-e2e='msg-input'] .e2e-send-msg-btn"] = [button]
+    browser.page.elements[DouyinDOMAdapter._SEND_BUTTON] = [button]
     if changed == "text":
         browser.page.elements[adapter._EDITOR][0].text = "new user draft"
     else:
@@ -797,7 +675,7 @@ def test_unrecognized_receipt_structure_times_out_as_uncertain(browser):
     with pytest.raises(SendUncertain):
         send(browser)
     assert browser.adapter.events.count("send") == 1
-    assert browser.page.clock[0] == 15
+    assert browser.page.clock[0] == 20
 
 
 def test_switched_account_cannot_confirm_its_own_message(browser, monkeypatch):
@@ -848,42 +726,12 @@ def group_record(raw="group-a", name="同名群"):
     return {"kind": "group", "identity": group_identity(raw), "name": name, "profile_url": ""}
 
 
-def test_group_send_resolves_stable_conversation_without_profile_navigation(browser):
-    target = group_record()
-    browser.adapter.active_identity = target["identity"]
-    browser.adapter.resolve_conversation = Mock(return_value=target)
-    browser.adapter.confirmation["identity"] = target["identity"]
-    boundary = Mock()
-    receipt = send(browser, identity=target["identity"], profile_url="", kind="group", before_send=boundary)
-    assert receipt["identity"] == target["identity"]
-    browser.adapter.resolve_conversation.assert_called_once_with(browser.page, target["identity"], kind="group")
-    assert browser.page.visits == ["https://www.douyin.com/jingxuan"]
-    assert "open" not in browser.adapter.events
-    boundary.assert_called_once()
-
-
 @pytest.mark.parametrize("kind,identity", [("group", "contact_a"), ("direct", group_identity("a")), ("unknown", "contact_a")])
 def test_mixed_recipient_namespaces_stop_before_browser_actions(browser, kind, identity):
     with pytest.raises(BrowserError):
         send(browser, identity=identity, kind=kind)
     assert browser.adapter.events == []
     assert browser.page.visits == []
-
-
-def test_group_binding_rechecks_independent_header(browser):
-    target = group_record()
-    browser.adapter.resolve_conversation = Mock(return_value=target)
-    with pytest.raises(BrowserError, match="聊天对象"):
-        browser.resolve_conversation(target["identity"])
-    assert browser.adapter.events == []
-
-
-def test_group_list_can_be_empty_and_rejects_duplicate_identity(browser):
-    browser.adapter.list_conversations = Mock(return_value=[])
-    assert browser.list_conversations() == []
-    browser.adapter.list_conversations.return_value = [group_record(), group_record()]
-    with pytest.raises(UnsupportedPage, match="重复"):
-        browser.list_conversations()
 
 
 def production_group(page, raw="group-a"):
@@ -896,39 +744,11 @@ def production_group(page, raw="group-a"):
     return adapter
 
 
-def test_group_list_filters_by_observed_type_and_keeps_duplicate_names(browser):
-    adapter = production_group(browser.page)
-    browser.page.elements["[data-e2e='conversation-item']"] = [
-        FixtureElement(conversation={"type": 1, "id": "person", "name": "同名群"}),
-        FixtureElement(conversation={"type": 2, "id": "group-a", "name": "同名群"}),
-        FixtureElement(conversation={"type": 2, "id": "group-b", "name": "同名群"}),
-    ]
-    assert adapter.list_conversations(browser.page) == [group_record("group-a"), group_record("group-b")]
-
-
 def test_group_header_numeric_id_is_never_stringified(browser):
     adapter = production_group(browser.page)
     browser.page.elements[adapter._HEADER][0].attributes["react_target"]["id"] = 1234567890123456789
     with pytest.raises(UnsupportedPage):
         adapter.conversation_identity(browser.page)
-
-
-def test_group_opens_exact_stable_id_and_verifies_header(browser):
-    adapter = production_group(browser.page)
-    wrong = FixtureElement(conversation={"type": 2, "id": "group-b", "name": "同名群"})
-    target = FixtureElement(conversation={"type": 2, "id": "group-a", "name": "同名群"})
-    browser.page.elements["[data-e2e='conversation-item']"] = [wrong, target]
-    assert adapter.resolve_conversation(browser.page, group_identity("group-a")) == group_record()
-    assert target.clicked and not getattr(wrong, "clicked", False)
-
-
-def test_group_resolution_rejects_person_with_same_raw_id(browser):
-    adapter = production_group(browser.page)
-    item = FixtureElement(conversation={"type": 1, "id": "group-a", "name": "同名群"})
-    browser.page.elements["[data-e2e='conversation-item']"] = [item]
-    with pytest.raises(BrowserError, match="找不到"):
-        adapter.resolve_conversation(browser.page, group_identity("group-a"))
-    assert not getattr(item, "clicked", False)
 
 
 def test_group_snapshot_refuses_messages_from_another_conversation(browser):
@@ -943,7 +763,7 @@ def test_group_receipt_requires_message_conversation_identity_and_type(browser, 
     adapter = production_group(browser.page)
     before = adapter.message_snapshot(browser.page)
     adapter.prepare_message(browser.page, "hello")
-    browser.page.elements["[data-e2e='im-dialog'] [data-e2e='msg-input'] .e2e-send-msg-btn"] = [FixtureElement()]
+    browser.page.elements[DouyinDOMAdapter._SEND_BUTTON] = [FixtureElement()]
     monkeypatch.setattr("douyinfire.browser.time.time", lambda: 5.5)
     adapter.trigger_send(browser.page)
     browser.page.elements[adapter._DIALOG + " .messageMessageBoxmessageBox"].append({
@@ -954,103 +774,6 @@ def test_group_receipt_requires_message_conversation_identity_and_type(browser, 
     receipt = adapter.confirm_message(browser.page, before, "hello", group_identity("group-a"))
     assert bool(receipt) is (conversation_id == "group-a" and conversation_type == 2)
 
-
-def direct_record(identity="contact_a", name="同名联系人"):
-    return {"kind": "direct", "identity": identity, "name": name, "profile_url": f"https://www.douyin.com/user/{identity}"}
-
-
-def direct_item(identity="contact_a", kind=1, raw="raw-conversation-a"):
-    return FixtureElement(conversation={"type": kind, "id": raw, "direct_id": identity, "name": "同名联系人"})
-
-
-def test_direct_candidates_filter_self_missing_identity_unknown_type_and_group(browser):
-    adapter = production_conversation(browser.page)
-    browser.page.elements[adapter._DIALOG] = [FixtureElement()]
-    browser.page.elements["[data-e2e='conversation-item']"] = [
-        direct_item("account_a"), direct_item(""), direct_item(None), direct_item(1234),
-        direct_item("group:invalid"), direct_item("self"), direct_item("me"),
-        direct_item("contact_a", 2), direct_item("contact_a", None), direct_item("contact_a", True),
-        direct_item("contact_a"), direct_item("contact_b", raw="other-conversation"),
-    ]
-    assert adapter.list_conversations(browser.page, kind="direct") == [direct_record(), direct_record("contact_b")]
-
-
-def test_direct_resolve_keeps_secuid_and_independently_verifies_header(browser):
-    adapter = production_conversation(browser.page)
-    browser.page.elements[adapter._DIALOG] = [FixtureElement()]
-    target, other = direct_item(), direct_item("contact_b")
-    browser.page.elements["[data-e2e='conversation-item']"] = [other, target]
-    assert adapter.resolve_conversation(browser.page, "contact_a", kind="direct") == direct_record()
-    assert target.clicked and not getattr(other, "clicked", False)
-
-
-@pytest.mark.parametrize("type_value", [2, None, True])
-def test_direct_resolve_cannot_open_another_conversation_type(browser, type_value):
-    adapter = production_conversation(browser.page)
-    browser.page.elements[adapter._DIALOG] = [FixtureElement()]
-    item = direct_item(kind=type_value)
-    browser.page.elements["[data-e2e='conversation-item']"] = [item]
-    with pytest.raises(BrowserError, match="找不到"):
-        adapter.resolve_conversation(browser.page, "contact_a", kind="direct")
-    assert not getattr(item, "clicked", False)
-
-
-def test_direct_duplicates_with_different_raw_conversation_ids_are_ambiguous(browser):
-    adapter = production_conversation(browser.page)
-    browser.page.elements[adapter._DIALOG] = [FixtureElement()]
-    items = [direct_item(raw="raw-one"), direct_item(raw="raw-two")]
-    browser.page.elements["[data-e2e='conversation-item']"] = items
-    with pytest.raises(UnsupportedPage, match="重复"):
-        adapter.list_conversations(browser.page, kind="direct")
-    with pytest.raises(UnsupportedPage, match="多个"):
-        adapter.resolve_conversation(browser.page, "contact_a", kind="direct")
-    assert not any(getattr(item, "clicked", False) for item in items)
-
-
-@pytest.mark.parametrize("change", [{"direct_id": "contact_b"}, {"type": 2}, {"type": True}])
-def test_direct_candidate_is_rechecked_before_click(browser, change):
-    adapter = production_conversation(browser.page)
-    browser.page.elements[adapter._DIALOG] = [FixtureElement()]
-    item = direct_item()
-    original = item.attributes["conversation"]
-    item.evaluate = Mock(side_effect=[dict(original), dict(original, **change)])
-    browser.page.elements["[data-e2e='conversation-item']"] = [item]
-    with pytest.raises(UnsupportedPage, match="发生变化"):
-        adapter.resolve_conversation(browser.page, "contact_a", kind="direct")
-    assert not getattr(item, "clicked", False)
-
-
-@pytest.mark.parametrize("target", [{"type": 1, "direct_id": "contact_b"}, {"type": 2, "id": "contact_a", "direct_id": "contact_a"}])
-def test_direct_opening_requires_independent_matching_header_type_and_identity(browser, target):
-    adapter = production_conversation(browser.page)
-    browser.page.elements[adapter._DIALOG] = [FixtureElement()]
-    browser.page.elements[adapter._HEADER] = [FixtureElement(react_target=target)]
-    browser.page.elements["[data-e2e='conversation-item']"] = [direct_item()]
-    with pytest.raises(BrowserError, match="不一致"):
-        adapter.resolve_conversation(browser.page, "contact_a", kind="direct")
-
-
-def test_direct_self_resolution_stops_before_list_is_opened(browser):
-    adapter = production_conversation(browser.page)
-    adapter._open_message_list = Mock()
-    with pytest.raises(BrowserError, match="自己"):
-        adapter.resolve_conversation(browser.page, "account_a", kind="direct")
-    adapter._open_message_list.assert_not_called()
-
-
-def test_browser_direct_list_and_resolution_return_canonical_profile_without_visiting_it(browser):
-    browser.adapter.list_conversations = Mock(return_value=[direct_record(), direct_record("account_a")])
-    browser.adapter.resolve_conversation = Mock(return_value=direct_record())
-    assert browser.list_conversations(kind="direct") == [direct_record()]
-    assert browser.resolve_conversation("contact_a", kind="direct") == direct_record()
-    assert all(url == "https://www.douyin.com/jingxuan" for url in browser.page.visits)
-    browser.adapter.resolve_conversation.assert_called_once_with(browser.page, "contact_a", kind="direct")
-
-
-def test_browser_direct_candidate_cannot_supply_an_unrelated_profile_url(browser):
-    browser.adapter.list_conversations = Mock(return_value=[dict(direct_record(), profile_url="https://example.com/")])
-    with pytest.raises(UnsupportedPage, match="主页"):
-        browser.list_conversations(kind="direct")
 
 from douyinfire.browser import parse_video_link
 
@@ -1113,3 +836,88 @@ def test_confirm_share_matches_only_the_new_card(monkeypatch):
     adapter, page = _share_adapter([_row(), _row(server_id="3", client_id="c3")])
     with pytest.raises(UnsupportedPage):
         adapter.confirm_share(page, {"1"}, "77", "peer")
+
+
+# ---- /chat engine contracts ----
+
+def test_open_chat_retries_transient_failure_with_fresh_navigation(browser):
+    calls = []
+
+    def flaky(page):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("list wrapper detached")
+        return True
+
+    browser.adapter.chat_ready = flaky
+    assert browser.open_chat()["identity"] == "account_a"
+    assert browser.page.visits == ["https://www.douyin.com/chat"] * 2
+
+
+def test_open_chat_gives_up_after_three_attempts(browser):
+    browser.adapter.chat_ready = Mock(side_effect=RuntimeError("never ready"))
+    with pytest.raises(BrowserError):
+        browser.open_chat()
+    assert len(browser.page.visits) == 3
+
+
+def test_open_chat_reuses_verified_page_unless_forced(browser):
+    browser.open_chat()
+    browser.open_chat()
+    assert len(browser.page.visits) == 1
+    browser.open_chat(force=True)
+    assert len(browser.page.visits) == 2
+
+
+def test_login_required_is_not_retried(browser):
+    browser.adapter.account = None
+    with pytest.raises(LoginRequired):
+        browser.open_chat()
+    assert len(browser.page.visits) == 1
+
+
+def test_sync_dedupes_and_excludes_signed_in_account(browser):
+    group = group_identity("g1")
+    browser.adapter.conversations = [
+        {"kind": "direct", "identity": "contact_b", "name": "B", "spark": 3, "time": "10:00"},
+        {"kind": "direct", "identity": "contact_b", "name": "B again"},
+        {"kind": "direct", "identity": "account_a", "name": "me"},
+        {"kind": "group", "identity": group, "name": None},
+    ]
+    result = browser.sync_conversations()
+    assert result["account"]["identity"] == "account_a"
+    assert result["conversations"] == [
+        {"kind": "direct", "identity": "contact_b", "name": "B", "spark": 3, "time": "10:00"},
+        {"kind": "group", "identity": group, "name": "", "spark": None, "time": ""},
+    ]
+
+
+@pytest.mark.parametrize("row", [{"kind": "other", "identity": "x"}, "not a row", {"kind": "group", "identity": "contact_b"}])
+def test_sync_rejects_unrecognized_rows(browser, row):
+    browser.adapter.conversations = [row]
+    with pytest.raises(BrowserError):
+        browser.sync_conversations()
+
+
+def test_missing_target_is_not_retried_and_never_sends(browser):
+    browser.adapter.select_error = TargetMissing("not in list")
+    with pytest.raises(TargetMissing):
+        send(browser)
+    assert browser.adapter.events == ["open"]
+
+
+def test_existing_draft_is_not_retried_and_never_sends(browser):
+    browser.adapter.prepare_message = Mock(side_effect=DraftPresent("draft"))
+    with pytest.raises(DraftPresent):
+        send(browser)
+    assert browser.adapter.prepare_message.call_count == 1
+    assert "send" not in browser.adapter.events
+
+
+def test_transient_open_failure_is_retried_before_submission(browser):
+    browser.adapter.select_error = UnsupportedPage("list still loading")
+    receipt = send(browser)
+    assert receipt["status"] == "confirmed"
+    assert browser.adapter.events.count("open") == 2
+    assert browser.adapter.events.count("send") == 1
+    assert browser.page.visits == ["https://www.douyin.com/chat"] * 2

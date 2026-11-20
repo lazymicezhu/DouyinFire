@@ -25,25 +25,19 @@ def fake_worker(config, kind, user_id, contact_ids, payload, cancel, output):
     output.put({'type': 'worker_started', 'pid': os.getpid(), 'pgid': os.getpgrp()})
     user = config.user(user_id)
     scenario = payload.get('scenario', 'finish')
-    if kind in {'list_conversations', 'bind'}:
-        from douyinfire.identities import group_identity
-        contact = next(c for c in user.contacts if c.id == payload['contact_id'])
-        if kind == 'list_conversations':
-            identity = group_identity('fake-platform-group') if contact.kind == 'group' else 'fake-person'
-            result = {'kind': payload['kind'], 'user_id': 'wrong-account', 'contact_id': 'wrong-contact', 'job_id': 'wrong-job',
-                      'conversations': [{'kind': payload['kind'], 'identity': identity,
-                                         'name': '合成会话', 'profile_url': '' if contact.kind == 'group' else 'https://www.douyin.com/user/'+identity}]}
-        else:
-            identity = payload.get('identity', contact.identity)
-            if scenario == 'wrong_identity':
-                identity = group_identity('different-group') if contact.kind == 'group' else 'different-person'
-            result = {'kind': ('direct' if contact.kind == 'group' else 'group') if scenario == 'wrong_kind' else contact.kind,
-                      'contact_id': contact.id, 'identity': identity, 'name': '已核实合成群' if contact.kind == 'group' else '已核实联系人',
-                      'profile_url': '' if contact.kind == 'group' else 'https://www.douyin.com/user/'+identity}
-        output.put({'type': 'finished', 'result': result, 'cancelled': scenario == 'cancelled_bind'})
+    if kind == 'sync':
+        output.put({'type': 'progress', 'progress': {'step': 'sync', 'status': 'running', 'detail': '读取全部会话'}})
+        output.put({'type': 'finished', 'result': {'identity': user.identity, 'name': 'n', 'synced_at': 't', 'count': 3},
+                    'cancelled': scenario == 'cancelled_sync'})
         output.close()
         output.join_thread()
         return
+    if scenario == 'live':
+        output.put({'type': 'progress', 'progress': {'step': 'contact', 'status': 'running', 'detail': 'fake friend',
+                                                     'contact_id': user.contacts[0].id, 'index': 1, 'total': 1}})
+        output.put({'type': 'progress', 'progress': {'step': 'send', 'status': 'running', 'detail': '发送'}})
+        output.put({'type': 'contact_result', 'result': {'contact_id': user.contacts[0].id, 'status': 'confirmed'}})
+        output.put({'type': 'contact_result', 'result': 'not a dict'})
     if scenario == 'crash_after_dispatch':
         ledger = Ledger(config.data_dir)
         attempt, _ = ledger.claim(user, user.contacts[0], '2026-10-10', 'test only')
@@ -172,136 +166,102 @@ def test_spawn_completion_drains_every_late_event(config_path, late_reads):
         manager.close()
 
 
-def add_group(config_path):
-    config = load_config(config_path)
-    config.users[0].contacts.append(ContactConfig('待绑定群', id='fake-group', kind='group'))
-    save_config(config, config_path)
-
-
 @pytest.mark.parametrize('cancelled', [False, True])
-def test_group_scan_results_are_correlated_by_supervisor_without_saving(config_path, cancelled):
-    add_group(config_path)
+def test_sync_job_reports_result_and_never_rewrites_config(config_path, cancelled):
     before = config_path.read_bytes()
     manager = TaskManager(config_path, schedule=False, process_context=LocalSpawnContext())
     try:
-        started = manager.start('list_conversations', user_id='fake-account',
-                                payload={'kind': 'group', 'contact_id': 'fake-group', 'job_id': 'spoof',
-                                         'scenario': 'cancelled_bind' if cancelled else 'finish'})
+        started = manager.start('sync', user_id='fake-account',
+                                payload={'scenario': 'cancelled_sync' if cancelled else 'finish'})
+        assert started['kind'] == 'sync' and started['running']
         state = wait_idle(manager)
         assert state['error'] == ''
-        assert started['job_id'] == state['job_id'] != 'spoof'
         if cancelled:
-            assert state['result'] is None
+            assert state['result'] is None and state['message'] == '已停止'
         else:
-            assert state['result']['job_id'] == started['job_id']
-            assert state['result']['user_id'] == 'fake-account'
-            assert state['result']['contact_id'] == 'fake-group'
-            assert len(state['result']['conversations']) == 1
+            assert state['result']['count'] == 3 and state['message'] == '已完成'
         assert config_path.read_bytes() == before
     finally:
         manager.close()
 
 
-@pytest.mark.parametrize('scenario,saved', [('finish', True), ('wrong_kind', False),
-                                          ('wrong_identity', False), ('cancelled_bind', False)])
-def test_group_bind_only_saves_matching_verified_identity(config_path, scenario, saved):
-    from douyinfire.identities import group_identity
-    add_group(config_path)
-    identity = group_identity('fake-platform-group')
-    original = load_config(config_path).users[0].contacts[0]
-    manager = TaskManager(config_path, schedule=False, process_context=LocalSpawnContext())
-    try:
-        manager.start('bind', user_id='fake-account', payload={'contact_id': 'fake-group', 'identity': identity, 'scenario': scenario})
-        state = wait_idle(manager)
-        config = load_config(config_path)
-        group = config.users[0].contacts[1]
-        assert group.kind == 'group' and group.profile_url == ''
-        assert group.identity == (identity if saved else '')
-        assert config.users[0].contacts[0] == original
-        if saved:
-            assert group.name == '已核实合成群' and state['error'] == ''
-        elif scenario != 'cancelled_bind':
-            assert state['error']
-    finally:
-        manager.close()
-
-
-def test_direct_scan_is_read_only_and_keeps_job_correlation(config_path):
-    original = config_path.read_bytes()
-    manager = TaskManager(config_path, schedule=False, process_context=LocalSpawnContext())
-    try:
-        started = manager.start('list_conversations', user_id='fake-account',
-                                payload={'kind': 'direct', 'contact_id': 'fake-contact'})
-        state = wait_idle(manager)
-        assert state['error'] == ''
-        result = state['result']
-        assert result['kind'] == 'direct' and result['job_id'] == started['job_id']
-        assert result['user_id'] == 'fake-account' and result['contact_id'] == 'fake-contact'
-        assert result['conversations'][0]['profile_url'] == 'https://www.douyin.com/user/fake-person'
-        assert config_path.read_bytes() == original
-    finally:
-        manager.close()
-
-
-@pytest.mark.parametrize('scenario,saved', [('finish', True), ('wrong_kind', False),
-                                          ('wrong_identity', False), ('cancelled_bind', False)])
-def test_direct_list_binding_requires_selected_identity_and_correct_kind(config_path, scenario, saved):
-    before = load_config(config_path).users[0].contacts[0]
-    manager = TaskManager(config_path, schedule=False, process_context=LocalSpawnContext())
-    try:
-        manager.start('bind', user_id='fake-account', payload={'contact_id': 'fake-contact',
-                      'identity': 'selected-person', 'scenario': scenario})
-        state = wait_idle(manager)
-        contact = load_config(config_path).users[0].contacts[0]
-        if saved:
-            assert state['error'] == ''
-            assert contact.kind == 'direct' and contact.identity == 'selected-person'
-            assert contact.profile_url == 'https://www.douyin.com/user/selected-person'
-        else:
-            assert contact == before
-            if scenario != 'cancelled_bind':
-                assert state['error']
-    finally:
-        manager.close()
-
-
-@pytest.mark.parametrize('conversation_kind', ['direct', 'group'])
-def test_worker_dispatches_requested_conversation_kind_to_read_only_task(config_path, monkeypatch, conversation_kind):
-    import douyinfire.tasks as tasks
-    calls = []
-
-    def list_stub(config, user, kind, **kwargs):
-        calls.append((user.id, kind))
-        return {'kind': kind, 'conversations': []}
-
-    monkeypatch.setattr(tasks, 'list_conversations', list_stub)
-    monkeypatch.setattr(manager_module.os, 'setsid', lambda: None)
-    output = queue.Queue()
-    manager_module.worker_main(load_config(config_path), 'list_conversations', 'fake-account', None,
-                               {'kind': conversation_kind}, threading.Event(), output)
-    events = []
-    while not output.empty():
-        events.append(output.get_nowait())
-    assert calls == [('fake-account', conversation_kind)]
-    assert events[-1]['result'] == {'kind': conversation_kind, 'conversations': []}
-
-
-def test_group_jobs_require_saved_group_and_canonical_identity(config_path):
-    add_group(config_path)
+def test_sync_requires_a_signed_in_account_and_unknown_kinds_are_rejected(config_path):
+    config = load_config(config_path)
+    config.users[0].identity = ''
+    save_config(config, config_path)
     context = LocalSpawnContext()
     manager = TaskManager(config_path, schedule=False, process_context=context)
     try:
-        for kind, payload in [
-            ('list_conversations', {'kind': 'group', 'contact_id': 'unknown'}),
-            ('list_conversations', {'kind': 'group', 'contact_id': 'fake-contact'}),
-            ('list_conversations', {'kind': 'direct', 'contact_id': 'fake-group'}),
-            ('bind', {'contact_id': 'fake-group', 'identity': 'not-a-group'}),
-        ]:
+        for kind, user_id in [('sync', 'fake-account'), ('sync', ''), ('bind', 'fake-account'),
+                              ('list_conversations', 'fake-account'), ('anything', '')]:
             with pytest.raises(ValueError):
-                manager.start(kind, user_id='fake-account', payload=payload)
+                manager.start(kind, user_id=user_id)
         assert context.processes == []
     finally:
         manager.close()
+
+
+def test_run_exposes_current_contact_and_live_results(config_path):
+    manager = TaskManager(config_path, schedule=False, process_context=LocalSpawnContext(late_reads=True))
+    try:
+        manager.start('run', user_id='fake-account', payload={'scenario': 'live'})
+        state = wait_idle(manager)
+        assert state['current']['contact_id'] == 'fake-contact' and state['current']['total'] == 1
+        assert state['progress']['step'] == 'last'
+        assert state['live'] == [{'contact_id': 'fake-contact', 'status': 'confirmed'}]
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize('targets', [[], ['unknown-contact'], 'fake-contact'])
+def test_selected_targets_must_be_current_conversations(config_path, targets):
+    context = LocalSpawnContext()
+    manager = TaskManager(config_path, schedule=False, process_context=context)
+    try:
+        with pytest.raises(ValueError):
+            manager.start('run', user_id='fake-account', contact_ids=targets)
+        with pytest.raises(ValueError):
+            manager.start('run', contact_ids=['fake-contact'])
+        assert context.processes == []
+    finally:
+        manager.close()
+
+
+def test_worker_runs_exactly_the_selected_conversations_even_if_disabled(config_path, monkeypatch):
+    import douyinfire.tasks as tasks
+    config = load_config(config_path)
+    config.users[0].contacts[0].enabled = False
+    config.users[0].contacts.append(ContactConfig('other', 'https://www.douyin.com/user/other', id='other', identity='other'))
+    seen = []
+
+    def run_stub(config, user, **kwargs):
+        seen.append([(c.id, c.enabled) for c in user.contacts])
+        return {'user_id': user.id, 'results': []}
+
+    monkeypatch.setattr(tasks, 'run_user', run_stub)
+    monkeypatch.setattr(manager_module.os, 'setsid', lambda: None)
+    output = queue.Queue()
+    manager_module.worker_main(config, 'run', 'fake-account', ['fake-contact'], {}, threading.Event(), output)
+    assert seen == [[('fake-contact', True)]]
+
+
+def test_worker_dispatches_sync_to_read_only_task(config_path, monkeypatch):
+    import douyinfire.tasks as tasks
+    calls = []
+
+    def sync_stub(config, user, **kwargs):
+        calls.append(user.id)
+        return {'count': 0}
+
+    monkeypatch.setattr(tasks, 'sync_conversations', sync_stub)
+    monkeypatch.setattr(manager_module.os, 'setsid', lambda: None)
+    output = queue.Queue()
+    manager_module.worker_main(load_config(config_path), 'sync', 'fake-account', None, {}, threading.Event(), output)
+    events = []
+    while not output.empty():
+        events.append(output.get_nowait())
+    assert calls == ['fake-account']
+    assert events[-1]['result'] == {'count': 0}
 
 
 @pytest.mark.parametrize('previous_kind', ['direct', 'group'])
@@ -332,7 +292,7 @@ def test_retry_does_not_follow_local_contact_id_to_a_different_recipient(config_
         changed = config.users[0].contacts[0]
         changed.kind, changed.profile_url, changed.identity = 'group', '', group_identity('new-group')
         save_config(config, config_path)
-        with pytest.raises(ValueError, match='新绑定或更换对象'):
+        with pytest.raises(ValueError, match='没有可重试'):
             manager.start('retry', user_id='fake-account')
         assert len(context.processes) == process_count
     finally:

@@ -179,19 +179,28 @@ def test_contact_change_requires_rebinding_and_unknown_ids_are_rejected(tmp_path
 def test_busy_and_stale_configuration_cannot_overwrite_saved_data(tmp_path):
     with running_server(tmp_path, sample_config()) as (gui, manager, server, _):
         manager.running = True
-        status, _, _ = request(server, gui, "POST", "/api/users/account-a", {"message": "wrong"})
+        status, _, _ = request(server, gui, "POST", "/api/users/account-a", {"contacts": []})
         assert status == 409
+        status, _, _ = request(server, gui, "POST", "/api/jobs", {"kind": "run", "user_id": "account-a"})
+        assert status == 409 and manager.started == []
+        # A running worker keeps its own snapshot, so the default message can change now.
+        status, _, _ = request(server, gui, "POST", "/api/users/account-a", {"message": "运行中也能改"})
+        assert status == 200
         status, _, _ = request(server, gui, "POST", "/api/cancel", {})
         assert status == 200 and not manager.running
         status, _, _ = request(server, gui, "POST", "/api/users/account-a", {"revision": "stale", "message": "wrong"})
         assert status == 409
-        assert load_config(gui.config_path).users[0].message == "默认 A"
+        saved = load_config(gui.config_path).users[0]
+        assert saved.message == "运行中也能改" and len(saved.contacts) == 1
 
 
 def test_job_dispatch_and_uncertain_resolution_are_explicit(tmp_path):
     with running_server(tmp_path, sample_config()) as (gui, manager, server, _):
-        status, _, _ = request(server, gui, "POST", "/api/jobs", {"kind": "bind", "user_id": "account-a", "payload": {"contact_id": "contact-a", "profile_url": "https://www.douyin.com/user/target-a"}})
-        assert status == 200 and manager.started[0]["kind"] == "bind"
+        for kind in ("bind", "list_conversations", "anything"):
+            status, _, _ = request(server, gui, "POST", "/api/jobs", {"kind": kind, "user_id": "account-a"})
+            assert status == 400
+        status, _, _ = request(server, gui, "POST", "/api/jobs", {"kind": "sync", "user_id": "account-a"})
+        assert status == 200 and manager.started[0]["kind"] == "sync"
         assert manager.started[0]["user_id"] == "account-a"
         request(server, gui, "POST", "/api/cancel", {})
         manager.attempts = [{"id": "attempt-a", "user_id": "account-a", "status": "uncertain"}]
@@ -218,46 +227,6 @@ def test_gui_refuses_public_binding(tmp_path):
         run_gui(tmp_path / "config.yaml", host="0.0.0.0", manager=StubManager())
 
 
-def test_real_html_preserves_account_and_unsaved_changes(tmp_path):
-    playwright = pytest.importorskip("playwright.sync_api")
-    with running_server(tmp_path, sample_config()) as (gui, manager, server, _), playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        errors = []
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.goto(f"http://127.0.0.1:{server.server_port}")
-        page.locator("#accountSelect").select_option("account-b")
-        page.locator("#message").fill("保留我的编辑")
-        page.evaluate("refresh()")
-        assert page.locator("#accountSelect").input_value() == "account-b"
-        assert page.locator("#message").input_value() == "保留我的编辑"
-        assert page.locator("#run").is_disabled()
-        page.locator("#save").click()
-        playwright.expect(page.locator("#run")).to_be_enabled()
-        saved = load_config(gui.config_path)
-        assert saved.user("account-b").message == "保留我的编辑"
-        assert saved.user("account-a").message == "默认 A"
-        assert saved.schedule.min_contact_interval_seconds == 90
-        assert page.locator("#accountSelect").input_value() == "account-b"
-        page.locator("#check").click()
-        playwright.expect(page.locator("#stop")).to_be_visible()
-        assert manager.started[-1]["user_id"] == "account-b"
-        assert page.locator("#save").is_disabled()
-        page.locator("#stop").click()
-        playwright.expect(page.locator("#run")).to_be_visible()
-        playwright.expect(page.locator("#run")).to_be_enabled()
-        manager.attempts = [{"id": "attempt-b", "user_id": "account-b", "contact": "同事", "message": "问候", "status": "uncertain", "date": "2026-10-10"}]
-        page.evaluate("refresh()")
-        page.get_by_text("我已核实：未发送", exact=True).wait_for()
-        page.once("dialog", lambda dialog: dialog.accept())
-        page.get_by_text("我已核实：未发送", exact=True).click()
-        playwright.expect(page.get_by_text("允许再次手动执行", exact=True)).to_be_visible()
-        assert manager.resolved == [("attempt-b", "retry_allowed")]
-        assert len(manager.started) == 1
-        assert errors == []
-        browser.close()
-
-
 def test_health_identifies_the_app_without_exposing_configuration(tmp_path):
     with running_server(tmp_path) as (gui, _, server, _):
         status, result, _ = request(server, gui, "GET", "/api/health")
@@ -268,35 +237,6 @@ def test_health_identifies_the_app_without_exposing_configuration(tmp_path):
         assert result["config_id"] == hashlib.sha256(str(gui.config_path.resolve()).encode()).hexdigest()
 
 
-def test_real_html_first_setup_and_contact_binding(tmp_path):
-    playwright = pytest.importorskip("playwright.sync_api")
-    with running_server(tmp_path) as (gui, manager, server, _), playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={"width": 390, "height": 844})
-        page.goto(f"http://127.0.0.1:{server.server_port}")
-        page.locator("#firstAccount").click()
-        page.locator("#newAccountName").fill("日常账号")
-        page.locator("#confirmAdd").click()
-        playwright.expect(page.locator("#workspace")).to_be_visible()
-        page.locator("#message").fill("你好")
-        page.locator("#addContact").click()
-        page.locator("[data-field=name]").fill("好友")
-        page.locator('.profile-entry summary').click()
-        page.locator("[data-field=profile_url]").fill("https://www.douyin.com/user/example")
-        playwright.expect(page.locator("[data-bind]")).to_be_disabled()
-        page.locator("#save").click()
-        playwright.expect(page.locator("[data-bind]")).to_be_enabled()
-        saved = load_config(gui.config_path)
-        assert saved.users[0].contacts[0].id
-        page.locator('.profile-entry summary').click()
-        page.locator("[data-profile-bind]").click()
-        playwright.expect(page.locator("#stop")).to_be_visible()
-        assert manager.started[0]["kind"] == "bind"
-        assert manager.started[0]["payload"]["contact_id"] == saved.users[0].contacts[0].id
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        browser.close()
-
-
 def test_real_manager_can_initialize_empty_configuration(tmp_path):
     gui = GuiServer(tmp_path / "config" / "douyinfire.yaml", service_controller=lambda action: {"status": "test"})
     try:
@@ -304,26 +244,6 @@ def test_real_manager_can_initialize_empty_configuration(tmp_path):
         assert gui.state()["manager"]["running"] is False
     finally:
         gui.manager.close()
-
-
-def test_real_html_shows_migration_notes_and_failures_without_ledger(tmp_path):
-    playwright = pytest.importorskip("playwright.sync_api")
-    raw = sample_config()
-    raw["migration_warnings"] = ["旧联系人需要重新绑定，自动执行已暂停。"]
-    with running_server(tmp_path, raw) as (gui, manager, server, _), playwright.sync_playwright() as p:
-        manager.user_id = "account-a"
-        manager.result = {"user_id": "account-a", "results": [
-            {"contact": "未绑定好友", "status": "failed", "reason": "请先核对并绑定此联系人。", "contact_id": "unbound"},
-            {"contact": "已问候好友", "status": "confirmed", "skipped": True, "reason": "今天已确认发送，跳过重复任务", "attempt_id": "prior"}]}
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.goto(f"http://127.0.0.1:{server.server_port}")
-        playwright.expect(page.locator("#migrationWarnings")).to_contain_text("旧联系人需要重新绑定")
-        playwright.expect(page.locator("#latestResult")).to_contain_text("未发送 1")
-        playwright.expect(page.locator("#latestResult")).to_contain_text("已跳过 1")
-        playwright.expect(page.locator("#latestResult")).to_contain_text("请先核对并绑定此联系人")
-        assert manager.history("account-a") == []
-        browser.close()
 
 
 @contextmanager
@@ -498,186 +418,141 @@ def test_switching_contact_kind_clears_binding_without_overwriting_other_contact
         assert restored.identity == '' and restored.profile_url == 'https://www.douyin.com/user/new-target'
 
 
-def complete_group_scan(manager, *, job_id=None, user_id='account-a', contact_id='group-a'):
+def write_cache(gui, user_id, rows, synced_at="2026-11-20T10:00:00+08:00"):
+    config = load_config(gui.config_path)
+    path = config.data_dir / "conversations" / f"{user_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"synced_at": synced_at, "conversations": rows}, ensure_ascii=False), encoding="utf-8")
+
+
+def cache_rows():
     from douyinfire.identities import group_identity
-    manager.running = False
-    manager.result = {'job_id': job_id or manager.job_id, 'user_id': user_id, 'contact_id': contact_id,
-                      'kind': 'group', 'conversations': [
-                          {'kind': 'group', 'identity': group_identity('synthetic-group-1'), 'name': '同名群', 'profile_url': ''},
-                          {'kind': 'group', 'identity': group_identity('synthetic-group-2'), 'name': '同名群', 'profile_url': ''}]}
+    return [
+        {"kind": "direct", "identity": "target-a", "name": "好友新名字", "spark": 30, "time": "昨天"},
+        {"kind": "direct", "identity": "new-b", "name": "新朋友", "spark": None, "time": "10:01"},
+        {"kind": "direct", "identity": "identity-a", "name": "我自己", "spark": None, "time": ""},
+        {"kind": "group", "identity": group_identity("9000000000000000001"), "name": "合成群", "spark": None, "time": ""},
+    ]
 
 
-def test_real_html_group_picker_requires_save_and_dispatches_selected_stable_identity(tmp_path):
-    from douyinfire.identities import group_identity
-    playwright = pytest.importorskip('playwright.sync_api')
-    with running_server(tmp_path, sample_config()) as (gui, manager, server, _), playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={'width': 390, 'height': 844})
-        errors = []
-        page.on('pageerror', lambda error: errors.append(str(error)))
-        page.goto(f'http://127.0.0.1:{server.server_port}')
-        row = page.locator('[data-contact-id="contact-a"]')
-        row.locator('[data-field=kind]').select_option('group')
-        assert row.locator('[data-field=profile_url]').is_hidden()
-        assert row.locator('[data-bind]').is_disabled()
-        page.locator('#save').click()
-        playwright.expect(row.locator('[data-bind]')).to_be_enabled()
-        assert load_config(gui.config_path).user('account-a').contacts[0].identity == ''
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as dispatched:
-            row.locator('[data-bind]').click()
-        assert dispatched.value.status == 200
-        playwright.expect(page.locator('#groupDialog')).to_be_visible()
-        assert manager.started[-1]['kind'] == 'list_conversations'
-        assert manager.started[-1]['payload'] == {'kind': 'group', 'contact_id': 'contact-a'}
-        complete_group_scan(manager, contact_id='contact-a')
-        page.evaluate('refresh()')
-        playwright.expect(page.locator('.group-choice')).to_have_count(2)
-        assert page.locator('#confirmGroup').is_disabled()
-        page.locator('.group-choice input').nth(1).check()
-        page.locator('#confirmGroup').click()
-        playwright.expect(page.locator('#groupDialog')).not_to_be_visible()
-        assert manager.started[-1] == {'kind': 'bind', 'user_id': 'account-a', 'contact_ids': None,
-                                      'payload': {'contact_id': 'contact-a', 'identity': group_identity('synthetic-group-2')}}
-        assert all(job['kind'] not in {'run', 'retry'} for job in manager.started)
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        assert errors == []
-        browser.close()
+def test_conversations_merge_synced_list_with_saved_settings(tmp_path):
+    with running_server(tmp_path, sample_config()) as (gui, _, server, _):
+        status, empty, _ = request(server, gui, "GET", "/api/conversations?user_id=account-a")
+        assert status == 200 and empty["synced_at"] == ""
+        assert [(i["identity"], i["synced"]) for i in empty["items"]] == [("target-a", False)]
+        write_cache(gui, "account-a", cache_rows())
+        status, result, _ = request(server, gui, "GET", "/api/conversations?user_id=account-a")
+        items = {i["identity"]: i for i in result["items"]}
+        assert "identity-a" not in items and len(items) == 3
+        assert items["target-a"]["contact_id"] == "contact-a" and items["target-a"]["enabled"]
+        assert items["target-a"]["message"] == "特定问候" and items["target-a"]["name"] == "好友新名字"
+        assert items["new-b"]["contact_id"] == "" and not items["new-b"]["enabled"]
+        status, _, _ = request(server, gui, "GET", "/api/conversations?user_id=missing")
+        assert status == 404
 
 
-@pytest.mark.parametrize('mismatch', ['job', 'account', 'contact'])
-def test_group_picker_ignores_mismatched_results_and_account_switch(tmp_path, mismatch):
-    playwright = pytest.importorskip('playwright.sync_api')
-    with running_server(tmp_path, group_config()) as (_, manager, server, _), playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.goto(f'http://127.0.0.1:{server.server_port}')
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as dispatched:
-            page.locator('[data-contact-id="group-a"] [data-bind]').click()
-        assert dispatched.value.status == 200
-        complete_group_scan(manager, job_id='old-job' if mismatch == 'job' else None,
-                            user_id='account-b' if mismatch == 'account' else 'account-a',
-                            contact_id='contact-a' if mismatch == 'contact' else 'group-a')
-        page.evaluate('refresh()')
-        assert page.locator('.group-choice').count() == 0
-        assert page.locator('#confirmGroup').is_disabled()
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as dispatched:
-            page.locator('#refreshGroups').click()
-        assert dispatched.value.status == 200
-        assert manager.started[-1]['kind'] == 'list_conversations'
-        complete_group_scan(manager)
-        page.evaluate('refresh()')
-        playwright.expect(page.locator('.group-choice')).to_have_count(2)
-        manager.job_id = 'newer-unrelated-job'
-        page.evaluate('refresh()')
-        assert page.locator('.group-choice').count() == 0
-        assert page.locator('#confirmGroup').is_disabled()
-        page.evaluate("choose('account-b')")
-        assert not page.locator('#groupDialog').is_visible()
-        assert page.locator('#accountSelect').input_value() == 'account-b'
-        assert all(job['kind'] == 'list_conversations' for job in manager.started)
-        browser.close()
+def test_toggle_and_message_take_effect_immediately_even_while_running(tmp_path):
+    with running_server(tmp_path, sample_config()) as (gui, manager, server, _):
+        manager.running = True
+        target = {"kind": "direct", "identity": "new-b", "name": "新朋友"}
+        status, result, _ = request(server, gui, "POST", "/api/conversations/update",
+                                    {"user_id": "account-a", "targets": [target], "enabled": True})
+        assert status == 200
+        contact = load_config(gui.config_path).user("account-a").contacts[-1]
+        assert contact.id == result["contact_ids"][0] and contact.enabled
+        assert contact.identity == "new-b" and contact.name == "新朋友"
+        assert contact.profile_url == "https://www.douyin.com/user/new-b"
+        status, _, _ = request(server, gui, "POST", "/api/conversations/update",
+                               {"user_id": "account-a", "targets": [target], "message": "  专属的话 "})
+        user = load_config(gui.config_path).user("account-a")
+        assert status == 200 and len(user.contacts) == 2
+        assert user.contacts[-1].message == "专属的话" and user.contacts[-1].enabled
+        assert user.contacts[0].identity == "target-a" and user.contacts[0].message == "特定问候"
+        assert manager.started == []
 
 
-def test_direct_picker_preserves_hidden_profile_and_binds_selected_identity(tmp_path):
-    playwright = pytest.importorskip('playwright.sync_api')
-    with running_server(tmp_path, sample_config()) as (gui, manager, server, _), playwright.sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page(viewport={'width': 390, 'height': 844})
-        errors = []
-        page.on('pageerror', lambda error: errors.append(str(error)))
-        page.goto(f'http://127.0.0.1:{server.server_port}')
-        row = page.locator('[data-contact-id="contact-a"]')
-        assert row.locator('[data-field=profile_url]').is_hidden()
-        assert row.locator('[data-bind]').inner_text() == '选择联系人'
-        page.locator('#message').fill('仅修改默认问候')
-        page.locator('#save').click()
-        playwright.expect(row.locator('[data-bind]')).to_be_enabled()
-        contact = load_config(gui.config_path).user('account-a').contacts[0]
-        assert contact.identity == 'target-a'
-        assert contact.profile_url == 'https://www.douyin.com/user/target-a'
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as dispatched:
-            row.locator('[data-bind]').click()
-        assert dispatched.value.status == 200
-        assert manager.started[-1]['payload'] == {'kind': 'direct', 'contact_id': 'contact-a'}
-        assert page.locator('#conversationTitle').inner_text() == '选择联系人'
+@pytest.mark.parametrize("payload", [
+    {"targets": [{"kind": "direct", "identity": "new-b"}], "enabled": "yes"},
+    {"targets": [{"kind": "direct", "identity": "new-b"}]},
+    {"targets": [{"kind": "direct", "identity": "identity-a"}], "enabled": True},
+    {"targets": [{"kind": "group", "identity": "not-a-group"}], "enabled": True},
+    {"targets": [], "enabled": True},
+    {"targets": ["new-b"], "enabled": True},
+    {"targets": [{"kind": "direct", "identity": "new-b"}], "message": "x" * 1001},
+])
+def test_invalid_conversation_updates_change_nothing(tmp_path, payload):
+    with running_server(tmp_path, sample_config()) as (gui, _, server, _):
+        before = gui.config_path.read_bytes()
+        status, result, _ = request(server, gui, "POST", "/api/conversations/update", {"user_id": "account-a", **payload})
+        assert status == 400 and result["error"]
+        assert gui.config_path.read_bytes() == before
+
+
+def test_run_on_selected_targets_saves_them_and_passes_exact_ids(tmp_path):
+    with running_server(tmp_path, sample_config()) as (gui, manager, server, _):
+        targets = [{"kind": "direct", "identity": "target-a"}, {"kind": "direct", "identity": "new-c", "name": "C"}]
+        url = "https://www.douyin.com/video/7709696442335644943"
+        status, result, _ = request(server, gui, "POST", "/api/jobs", {"kind": "run", "user_id": "account-a",
+                                                                       "targets": targets, "payload": {"video_url": url}})
+        assert status == 200, result
+        user = load_config(gui.config_path).user("account-a")
+        new = next(c for c in user.contacts if c.identity == "new-c")
+        assert not new.enabled  # selecting for one send does not turn on the daily job
+        assert manager.started[0]["contact_ids"] == ["contact-a", new.id]
+        assert manager.started[0]["payload"] == {"video_url": url}
         manager.running = False
-        # A group result must never populate a direct-conversation picker.
-        complete_group_scan(manager, contact_id='contact-a')
-        page.evaluate('refresh()')
-        assert page.locator('.group-choice').count() == 0
-        assert page.locator('#confirmGroup').is_disabled()
-        manager.result = {'kind': 'direct', 'job_id': manager.job_id, 'user_id': 'account-a',
-                          'contact_id': 'contact-a', 'conversations': [
-                              {'kind': 'direct', 'identity': identity, 'name': '同名好友',
-                               'profile_url': 'https://www.douyin.com/user/'+identity}
-                              for identity in ['friend-a', 'friend-b']]}
-        page.evaluate('refresh()')
-        playwright.expect(page.locator('.group-choice')).to_have_count(2)
-        assert page.locator('.group-choice input:checked').count() == 0
-        assert page.locator('#confirmGroup').is_disabled()
-        assert page.locator('.group-choice').nth(0).inner_text() != page.locator('.group-choice').nth(1).inner_text()
-        page.locator('.group-choice input').nth(1).check()
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as bound:
-            page.locator('#confirmGroup').click()
-        assert bound.value.status == 200
-        assert manager.started[-1] == {'kind': 'bind', 'user_id': 'account-a', 'contact_ids': None,
-                                      'payload': {'contact_id': 'contact-a', 'identity': 'friend-b'}}
-        assert all(job['kind'] in {'list_conversations', 'bind'} for job in manager.started)
-        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-        assert errors == []
-        browser.close()
+        status, _, _ = request(server, gui, "POST", "/api/jobs", {"kind": "sync", "user_id": "account-a", "targets": targets})
+        assert status == 400 and len(manager.started) == 1
 
 
-def test_new_direct_contact_can_be_saved_and_selected_without_typing_a_name(tmp_path):
-    playwright = pytest.importorskip('playwright.sync_api')
+def test_session_endpoint_lets_an_old_page_recover_its_token(tmp_path):
+    with running_server(tmp_path) as (gui, _, server, _):
+        status, result, _ = request(server, gui, "GET", "/api/session")
+        assert status == 200 and result == {"csrf": gui.csrf_token}
+        status, _, _ = request(server, gui, "GET", "/api/session", headers={"Host": "attacker.test"})
+        assert status == 403
+
+
+def test_html_has_no_unfilled_placeholders_or_inline_handlers(tmp_path):
+    with running_server(tmp_path) as (gui, _, server, _):
+        status, html, headers = request(server, gui, "GET", "/")
+        assert status == 200
+        assert "__CSRF_TOKEN__" not in html and "__CSP_NONCE__" not in html
+        assert " onclick=" not in html and " onchange=" not in html
+        assert "'unsafe-inline'" not in headers["Content-Security-Policy"].split("script-src")[-1].split(";")[0]
+
+
+def test_real_html_lists_toggles_and_sends_with_confirmation(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
     with running_server(tmp_path, sample_config()) as (gui, manager, server, _), playwright.sync_playwright() as p:
+        write_cache(gui, "account-a", cache_rows())
         browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.goto(f'http://127.0.0.1:{server.server_port}')
-        page.locator('#addContact').click()
-        row = page.locator('[data-contact-id=""]').first
-        assert row.locator('[data-field=name]').input_value() == '待选择的联系人'
-        row.locator('[data-field=kind]').select_option('group')
-        assert row.locator('[data-field=name]').input_value() == '待选择的群聊'
-        row.locator('[data-field=kind]').select_option('direct')
-        assert row.locator('[data-field=name]').input_value() == '待选择的联系人'
-        # A separate typed label must survive both type changes.
-        page.locator('#addContact').click()
-        custom = page.locator('[data-contact-id=""]').nth(1)
-        custom.locator('[data-field=name]').fill('   ')
-        custom.locator('[data-field=kind]').select_option('group')
-        assert custom.locator('[data-field=name]').input_value() == '待选择的群聊'
-        custom.locator('[data-field=name]').fill('')
-        custom.locator('[data-field=kind]').select_option('direct')
-        assert custom.locator('[data-field=name]').input_value() == '待选择的联系人'
-        custom.locator('[data-field=name]').fill('用户自己的称呼')
-        custom.locator('[data-field=kind]').select_option('group')
-        custom.locator('[data-field=kind]').select_option('direct')
-        assert custom.locator('[data-field=name]').input_value() == '用户自己的称呼'
-        custom.locator('[data-remove]').click()
-        page.locator('#save').click()
-        playwright.expect(page.locator('[data-contact-id=""]')).to_have_count(0)
-        contacts = load_config(gui.config_path).user('account-a').contacts
-        assert contacts[0].name == '好友' and contacts[0].identity == 'target-a'
-        assert contacts[1].name == '待选择的联系人' and contacts[1].kind == 'direct'
-        contact_id = contacts[1].id
-        row = page.locator(f'[data-contact-id="{contact_id}"]')
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as dispatched:
-            row.locator('[data-bind]').click()
-        assert dispatched.value.status == 200
-        assert manager.started[-1]['payload'] == {'kind': 'direct', 'contact_id': contact_id}
-        manager.running = False
-        manager.result = {'kind': 'direct', 'job_id': manager.job_id, 'user_id': 'account-a',
-                          'contact_id': contact_id, 'conversations': [
-                              {'kind': 'direct', 'identity': 'selected-friend', 'name': '列表里的好友',
-                               'profile_url': 'https://www.douyin.com/user/selected-friend'}]}
-        page.evaluate('refresh()')
-        playwright.expect(page.locator('.group-choice')).to_have_count(1)
-        assert page.locator('.group-choice input:checked').count() == 0
-        page.locator('.group-choice input').check()
-        with page.expect_response(lambda response: response.url.endswith('/api/jobs')) as bound:
-            page.locator('#confirmGroup').click()
-        assert bound.value.status == 200
-        assert manager.started[-1]['payload'] == {'contact_id': contact_id, 'identity': 'selected-friend'}
-        assert all(job['kind'] in {'list_conversations', 'bind'} for job in manager.started)
+        page = browser.new_page(viewport={"width": 390, "height": 844})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"http://127.0.0.1:{server.server_port}")
+        playwright.expect(page.locator("#list .row")).to_have_count(3)
+        row = page.locator("#list .row", has_text="新朋友")
+        row.locator(".switch").click()
+        deadline = __import__("time").monotonic() + 5
+        while __import__("time").monotonic() < deadline:
+            contacts = load_config(gui.config_path).user("account-a").contacts
+            if any(c.identity == "new-b" and c.enabled for c in contacts):
+                break
+            page.wait_for_timeout(50)
+        assert any(c.identity == "new-b" and c.enabled for c in load_config(gui.config_path).user("account-a").contacts)
+        page.locator("#q").fill("合成")
+        playwright.expect(page.locator("#list .row")).to_have_count(1)
+        page.locator("#q").fill("")
+        page.locator("#sendOn").click()
+        playwright.expect(page.locator("#confirm")).to_be_visible()
+        page.locator("#cfYes").click()
+        page.wait_for_function("() => true")
+        deadline = __import__("time").monotonic() + 5
+        while not manager.started and __import__("time").monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert manager.started and manager.started[0]["kind"] == "run"
+        assert manager.started[0]["user_id"] == "account-a"
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert errors == []
         browser.close()

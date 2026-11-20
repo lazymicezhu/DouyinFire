@@ -3,7 +3,7 @@
 import time
 import pytest
 
-from douyinfire.browser import BrowserError, DouyinDOMAdapter, LoginRequired, UnsupportedPage
+from douyinfire.browser import BrowserError, DouyinDOMAdapter, LoginRequired, TargetMissing, UnsupportedPage
 from douyinfire.identities import group_identity
 
 
@@ -27,7 +27,7 @@ def page(chromium):
         <!doctype html><html><head><meta charset="utf-8">
         <style>[contenteditable] { min-height: 40px; white-space: pre-wrap; }</style>
         </head><body>
-        <section data-e2e="im-dialog"><div data-e2e="msg-input">
+        <section class="componentsRightPanelwrapper"><div data-e2e="msg-input">
           <div id="editor" contenteditable="true" data-slate-editor="true"></div>
         </div></section>
         <script>
@@ -214,128 +214,6 @@ def test_zero_width_characters_in_ace_body_are_existing_draft(page, draft):
     assert page.evaluate("window.inputEvents") == 0
 
 
-def install_synthetic_profile(page):
-    """Fulfill a fake profile URL in memory; no request reaches a website."""
-    markup = """<!doctype html><html><head><meta charset="utf-8"></head><body>
-      <section data-e2e="user-detail"><button id="profile-message">私信</button></section>
-      <button data-e2e="im-entry">消息</button>
-      <section data-e2e="im-dialog" hidden>
-        <header class="StackLayoutStackChatHeaderuser" hidden>同名联系人</header>
-        <div data-e2e="msg-input">
-          <div id="profile-editor" contenteditable="true" data-slate-editor="true"
-               style="min-height:40px;white-space:pre-wrap" hidden></div>
-        </div>
-        <div id="conversation-list"></div>
-      </section>
-      <script>
-        window.profileEvents = [];
-        window.earlyClicks = 0;
-        window.openSyntheticConversation = identity => {
-          document.querySelector('[data-e2e="im-dialog"]').hidden = false;
-          const header = document.querySelector('header');
-          header.hidden = false;
-          header.__reactProps$fixture = {children: [{props: {
-            conversation: {type: 1, toParticipantSecUserId: identity}
-          }}]};
-          document.querySelector('#profile-editor').hidden = false;
-        };
-        document.querySelector('#profile-message').addEventListener('click', event => {
-          window.profileEvents.push('profile');
-          const handler = event.currentTarget.__reactProps$fixture?.onClick;
-          if (typeof handler === 'function') handler();
-          else window.earlyClicks++;
-        });
-        document.querySelector('[data-e2e="im-entry"]').addEventListener('click', () => {
-          window.profileEvents.push('entry');
-          document.querySelector('[data-e2e="im-dialog"]').hidden = false;
-        });
-        window.addSyntheticContact = (label, identity) => {
-          const item = document.createElement('button');
-          item.dataset.e2e = 'conversation-item';
-          item.textContent = '同名联系人';
-          item.__reactProps$fixture = {children: [{props: {children: {props: {
-            conversation: {toParticipantSecUserId: identity}
-          }}}}]};
-          item.addEventListener('click', () => {
-            window.profileEvents.push(label);
-            window.openSyntheticConversation(identity);
-          });
-          document.querySelector('#conversation-list').appendChild(item);
-        };
-      </script>
-    </body></html>"""
-    url = "https://www.douyin.com/user/synthetic_contact_a"
-    page.route(url, lambda route: route.fulfill(status=200, content_type="text/html", body=markup))
-    page.goto(url)
-
-
-def test_profile_button_waits_for_delayed_click_handler_before_clicking(page):
-    install_synthetic_profile(page)
-    page.evaluate("""() => {
-        const button = document.querySelector('#profile-message');
-        setTimeout(() => { button.__reactProps$fixture = {}; }, 150);
-        setTimeout(() => {
-            button.__reactProps$fixture.onClick = () => {
-                window.openSyntheticConversation('synthetic_contact_a');
-            };
-        }, 500);
-    }""")
-
-    DouyinDOMAdapter().open_conversation(page, "synthetic_contact_a")
-
-    assert page.evaluate("window.earlyClicks") == 0
-    assert page.evaluate("window.profileEvents") == ["profile"]
-    assert DouyinDOMAdapter().conversation_identity(page) == "synthetic_contact_a"
-
-
-def test_existing_target_conversation_is_reused_without_any_navigation_click(page):
-    install_synthetic_profile(page)
-    page.evaluate("window.openSyntheticConversation('synthetic_contact_a')")
-
-    DouyinDOMAdapter().open_conversation(page, "synthetic_contact_a")
-
-    assert page.evaluate("window.profileEvents") == []
-    assert page.evaluate("window.earlyClicks") == 0
-
-
-def test_existing_different_conversation_is_rejected_without_clicking(page):
-    install_synthetic_profile(page)
-    page.evaluate("window.openSyntheticConversation('synthetic_contact_b')")
-
-    with pytest.raises(BrowserError, match="不一致"):
-        DouyinDOMAdapter().open_conversation(page, "synthetic_contact_a")
-
-    assert page.evaluate("window.profileEvents") == []
-    assert DouyinDOMAdapter().conversation_identity(page) == "synthetic_contact_b"
-
-
-def test_recent_list_selects_unique_stable_identity_despite_same_display_name(page):
-    install_synthetic_profile(page)
-    page.evaluate("""() => {
-        document.querySelector('#profile-message').remove();
-        window.addSyntheticContact('other', 'synthetic_contact_b');
-        window.addSyntheticContact('target', 'synthetic_contact_a');
-    }""")
-
-    DouyinDOMAdapter().open_conversation(page, "synthetic_contact_a")
-
-    assert page.evaluate("window.profileEvents") == ["entry", "target"]
-    assert DouyinDOMAdapter().conversation_identity(page) == "synthetic_contact_a"
-
-
-def test_duplicate_stable_id_in_recent_list_is_rejected_without_selecting(page):
-    install_synthetic_profile(page)
-    page.evaluate("""() => {
-        document.querySelector('#profile-message').remove();
-        window.addSyntheticContact('first', 'synthetic_contact_a');
-        window.addSyntheticContact('second', 'synthetic_contact_a');
-    }""")
-
-    with pytest.raises(UnsupportedPage, match="重复"):
-        DouyinDOMAdapter().open_conversation(page, "synthetic_contact_a")
-
-    assert page.evaluate("window.profileEvents") == ["entry"]
-
 
 def add_message(page, **overrides):
     """A deliberately tiny React-props contract attached to a synthetic row."""
@@ -359,16 +237,16 @@ def add_message(page, **overrides):
         row.__reactProps$fixture = {children: [null, {props: {
             children: [{props: {children: [null, {props: {message}}]}}]
         }}]};
-        document.querySelector('[data-e2e="im-dialog"]').appendChild(row);
+        document.querySelector('.componentsRightPanelwrapper').appendChild(row);
     }""", message)
 
 
 @pytest.fixture
 def conversation(page):
     page.evaluate("""() => {
-        const dialog = document.querySelector('[data-e2e="im-dialog"]');
+        const dialog = document.querySelector('.componentsRightPanelwrapper');
         const header = document.createElement('header');
-        header.className = 'StackLayoutStackChatHeaderuser';
+        header.className = 'RightPanelHeaderuser';
         header.textContent = '任意显示名，身份只由绑定字段决定';
         header.__reactProps$fixture = {children: [{props: {
             conversation: {type: 1, toParticipantSecUserId: 'contact_a'}
@@ -501,100 +379,6 @@ def test_discard_does_not_touch_changed_or_already_submitted_draft(page, convers
     assert page.evaluate("window.backwardDeletionSelections") == []
 
 
-def install_group_list(page, *, hidden=False):
-    page.evaluate("""hidden => {
-        const dialog = document.querySelector('[data-e2e="im-dialog"]');
-        dialog.hidden = hidden;
-        const entry = document.createElement('div');
-        entry.dataset.e2e = 'im-entry';
-        const entryButton = document.createElement('button');
-        entryButton.dataset.e2e = 'something-button';
-        entryButton.textContent = '消息';
-        window.groupClicks = [];
-        entryButton.onclick = () => { window.groupClicks.push('entry'); dialog.hidden = false; };
-        entryButton.__reactProps$fixture = {onClick: () => {}};
-        entry.appendChild(entryButton);
-        document.body.prepend(entry);
-        const header = document.createElement('header');
-        header.className = 'StackLayoutStackChatHeaderuser';
-        header.textContent = '相同群名';
-        header.hidden = true;
-        dialog.prepend(header);
-        window.addSyntheticGroupRow = (id, type = 2) => {
-            const row = document.createElement('button');
-            row.dataset.e2e = 'conversation-item';
-            const title = document.createElement('span');
-            title.className = 'conversationConversationItemtitle';
-            title.textContent = '相同群名';
-            row.appendChild(title);
-            const conversation = {id, type, toParticipantSecUserId: type === 1 ? 'person_a' : ''};
-            row.__reactProps$fixture = {children: [{props: {children: {props: {conversation}}}}]};
-            row.onclick = () => {
-                window.groupClicks.push(id);
-                header.hidden = false;
-                header.__reactProps$fixture = {children: [{props: {conversation: {...conversation}}}]};
-            };
-            dialog.appendChild(row);
-        };
-        window.addSyntheticGroupRow('person-conversation', 1);
-        window.addSyntheticGroupRow('group-a');
-        window.addSyntheticGroupRow('group-b');
-    }""", hidden)
-
-
-def test_group_candidates_use_exact_react_conversation_type_and_id(page):
-    install_group_list(page, hidden=True)
-    adapter = DouyinDOMAdapter()
-    values = adapter.list_conversations(page)
-    assert values == [
-        {"kind": "group", "identity": group_identity(raw), "name": "相同群名", "profile_url": ""}
-        for raw in ["group-a", "group-b"]
-    ]
-    assert page.evaluate("window.groupClicks") == ["entry"]
-    selected = adapter.resolve_conversation(page, group_identity("group-b"))
-    assert selected["identity"] == group_identity("group-b")
-    assert page.evaluate("window.groupClicks") == ["entry", "group-b"]
-    assert adapter.conversation_identity(page) == selected["identity"]
-
-
-def test_group_header_cannot_be_replaced_by_list_candidate_identity(page):
-    install_group_list(page)
-    page.evaluate("""() => {
-        const row = [...document.querySelectorAll('[data-e2e="conversation-item"]')][1];
-        row.onclick = () => {
-            const header = document.querySelector('header');
-            header.hidden = false;
-            header.__reactProps$fixture = {children: [{props: {conversation: {id: 'wrong-group', type: 2}}}]};
-        };
-    }""")
-    with pytest.raises(BrowserError, match="不一致"):
-        DouyinDOMAdapter().resolve_conversation(page, group_identity("group-a"))
-    assert page.locator('#editor').inner_text() == ''
-
-
-def test_duplicate_group_id_is_rejected_even_when_display_names_match(page):
-    install_group_list(page)
-    page.evaluate("window.addSyntheticGroupRow('group-a')")
-    with pytest.raises(UnsupportedPage, match="重复"):
-        DouyinDOMAdapter().list_conversations(page)
-    assert page.evaluate("window.groupClicks") == []
-
-
-def test_group_entry_waits_until_observed_child_handler_is_ready(page):
-    install_group_list(page, hidden=True)
-    page.evaluate("""() => {
-        const entry = document.querySelector('[data-e2e="something-button"]');
-        delete entry.__reactProps$fixture;
-        window.earlyGroupClick = false;
-        entry.addEventListener('click', () => {
-            if (!entry.__reactProps$fixture?.onClick) window.earlyGroupClick = true;
-        });
-        setTimeout(() => { entry.__reactProps$fixture = {onClick: () => {}}; }, 300);
-    }""")
-    assert len(DouyinDOMAdapter().list_conversations(page)) == 2
-    assert page.evaluate("window.earlyGroupClick") is False
-
-
 @pytest.mark.parametrize("message_group,message_type", [("group-a", 2), ("group-b", 2), ("group-a", 1)])
 def test_group_receipt_reads_message_conversation_id_and_type(page, conversation, message_group, message_type):
     adapter, _ = conversation
@@ -617,103 +401,147 @@ def test_group_receipt_reads_message_conversation_id_and_type(page, conversation
     assert bool(receipt) is (message_group == "group-a" and message_type == 2)
 
 
-def install_direct_list(page):
-    install_group_list(page)
-    page.evaluate("""() => {
-        for (const row of document.querySelectorAll('[data-e2e="conversation-item"]')) row.remove();
+def install_chat_list(page, conversations, *, height=400, on_click="open"):
+    """A virtualized conversation list like /chat: only rows in view are rendered."""
+    page.evaluate("""([data, height, onClick]) => {
         const script = document.createElement('script');
-        script.id = 'RENDER_DATA'; script.type = 'application/json';
+        script.id = 'RENDER_DATA';
+        script.type = 'application/json';
         script.textContent = JSON.stringify({app: {user: {
             isLogin: true, statusCode: 0, info: {secUid: 'account_a', nickname: '合成账号'}
         }}});
         document.head.appendChild(script);
-        window.addSyntheticDirectRow = (id, directId, type = 1) => {
-            const row = document.createElement('button');
-            row.dataset.e2e = 'conversation-item';
-            const title = document.createElement('span');
-            title.className = 'conversationConversationItemtitle';
-            title.textContent = '同名联系人'; row.appendChild(title);
-            const conversation = {id, type, toParticipantSecUserId: directId};
-            row.__reactProps$fixture = {children: [{props: {children: {props: {conversation}}}}]};
-            row.onclick = () => {
-                window.groupClicks.push(id);
-                const header = document.querySelector('header'); header.hidden = false;
-                header.__reactProps$fixture = {children: [{props: {conversation: {...conversation}}}]};
-            };
-            document.querySelector('[data-e2e="im-dialog"]').appendChild(row);
-        };
-    }""")
+        const panel = document.querySelector('.componentsRightPanelwrapper');
+        const header = document.createElement('header');
+        header.className = 'RightPanelHeaderuser';
+        header.textContent = '会话头部';
+        header.__reactProps$fixture = {children: [{props: {conversation: null}}]};
+        panel.prepend(header);
+        const wrap = document.createElement('div');
+        wrap.className = 'conversationConversationListwrapper';
+        wrap.style.cssText = `height:${height}px;overflow:auto;position:relative`;
+        const inner = document.createElement('div');
+        inner.style.position = 'relative';
+        inner.style.height = (data.length * 60) + 'px';
+        wrap.appendChild(inner);
+        document.body.prepend(wrap);
+        window.listClicks = [];
+        function render() {
+            inner.textContent = '';
+            const first = Math.max(0, Math.floor(wrap.scrollTop / 60) - 2);
+            const last = Math.min(data.length, Math.ceil((wrap.scrollTop + height) / 60) + 2);
+            for (let i = first; i < last; i++) {
+                const c = data[i];
+                const row = document.createElement('div');
+                row.dataset.e2e = 'conversation-item';
+                row.style.cssText = `position:absolute;top:${i * 60}px;height:60px;left:0;right:0;overflow:hidden`;
+                const title = document.createElement('div');
+                title.className = 'conversationConversationItemtitle';
+                title.textContent = c.name;
+                row.appendChild(title);
+                for (const text of [c.spark, c.time, '预览']) {
+                    if (text === null || text === undefined) continue;
+                    const line = document.createElement('div');
+                    line.textContent = String(text);
+                    row.appendChild(line);
+                }
+                row.__reactProps$fixture = {children: [{props: {children: {props: {conversation: c.conversation}}}}]};
+                row.onclick = () => {
+                    window.listClicks.push(i);
+                    const shown = onClick === 'wrong'
+                        ? {type: 1, toParticipantSecUserId: 'someone_else'} : c.conversation;
+                    header.__reactProps$fixture.children[0].props.conversation = shown;
+                };
+                inner.appendChild(row);
+            }
+        }
+        wrap.addEventListener('scroll', render);
+        render();
+    }""", [conversations, height, on_click])
 
 
-def test_direct_list_filters_self_missing_identity_and_types_then_opens_exact_peer(page):
-    install_direct_list(page)
-    page.evaluate("""() => {
-        window.addSyntheticDirectRow('self-thread', 'account_a');
-        window.addSyntheticDirectRow('missing-peer', '');
-        window.addSyntheticDirectRow('group-with-peer', 'contact_a', 2);
-        window.addSyntheticDirectRow('unknown-type', 'contact_a', null);
-        window.addSyntheticDirectRow('boolean-type', 'contact_a', true);
-        window.addSyntheticDirectRow('raw-thread-a', 'contact_a');
-        window.addSyntheticDirectRow('raw-thread-b', 'contact_b');
-    }""")
+def synthetic_conversations(count):
+    items = []
+    for i in range(count):
+        if i % 5 == 0:
+            conversation = {"type": 2, "id": f"group-{i}", "toParticipantSecUserId": ""}
+        else:
+            conversation = {"type": 1, "id": f"0:1:{i}", "toParticipantSecUserId": f"contact_{i}"}
+        items.append({"name": f"会话{i}", "spark": i if i % 3 == 0 else None, "time": f"{i}分钟前",
+                      "conversation": conversation})
+    return items
+
+
+def test_scan_reads_every_conversation_from_a_virtualized_list(page):
+    items = synthetic_conversations(60)
+    items.insert(7, {"name": "我自己", "spark": None, "time": "",
+                     "conversation": {"type": 1, "id": "self", "toParticipantSecUserId": "account_a"}})
+    items.insert(9, {"name": "坏数据", "spark": None, "time": "", "conversation": {"type": 3, "id": "x"}})
+    install_chat_list(page, items)
+
+    found = DouyinDOMAdapter().scan_conversations(page)
+
+    identities = {row["identity"] for row in found}
+    assert len(found) == 60 == len(identities)
+    assert "account_a" not in identities
+    assert group_identity("group-0") in identities and "contact_59" in identities
+    by_id = {row["identity"]: row for row in found}
+    assert by_id["contact_3"] == {"kind": "direct", "identity": "contact_3", "name": "会话3", "spark": 3, "time": "3分钟前"}
+    assert by_id[group_identity("group-5")]["kind"] == "group"
+    assert by_id["contact_1"]["spark"] is None and by_id["contact_1"]["time"] == "1分钟前"
+    assert page.evaluate("window.listClicks") == []
+
+
+def test_select_scrolls_to_a_far_target_and_verifies_the_header(page):
+    install_chat_list(page, synthetic_conversations(60))
     adapter = DouyinDOMAdapter()
-    candidates = adapter.list_conversations(page, kind="direct")
-    assert candidates == [
-        {"kind": "direct", "identity": peer, "name": "同名联系人", "profile_url": f"https://www.douyin.com/user/{peer}"}
-        for peer in ["contact_a", "contact_b"]
-    ]
-    assert adapter.resolve_conversation(page, "contact_b", kind="direct") == candidates[1]
-    assert page.evaluate("window.groupClicks") == ["raw-thread-b"]
-    assert adapter.conversation_identity(page) == "contact_b"
-    assert page.locator("#editor").inner_text() == ""
+
+    adapter.select_conversation(page, "direct", "contact_58")
+
+    assert page.evaluate("window.listClicks") == [58]
+    assert adapter.conversation_identity(page) == "contact_58"
 
 
-def test_direct_repeated_peer_with_different_conversation_ids_is_not_guessed(page):
-    install_direct_list(page)
-    page.evaluate("""() => {
-        window.addSyntheticDirectRow('raw-thread-a', 'contact_a');
-        window.addSyntheticDirectRow('raw-thread-b', 'contact_a');
-    }""")
+def test_select_group_uses_conversation_id(page):
+    install_chat_list(page, synthetic_conversations(30))
+
+    DouyinDOMAdapter().select_conversation(page, "group", group_identity("group-25"))
+
+    assert page.evaluate("window.listClicks") == [25]
+
+
+def test_already_open_target_is_reused_without_clicking(page):
+    install_chat_list(page, synthetic_conversations(10))
     adapter = DouyinDOMAdapter()
+    adapter.select_conversation(page, "direct", "contact_2")
+
+    adapter.select_conversation(page, "direct", "contact_2")
+
+    assert page.evaluate("window.listClicks") == [2]
+
+
+def test_missing_target_is_reported_without_clicking(page):
+    install_chat_list(page, synthetic_conversations(20))
+
+    with pytest.raises(TargetMissing):
+        DouyinDOMAdapter().select_conversation(page, "direct", "contact_404")
+
+    assert page.evaluate("window.listClicks") == []
+
+
+def test_duplicate_identity_in_list_is_rejected_without_clicking(page):
+    items = synthetic_conversations(6)
+    items.append(dict(items[2]))
+    install_chat_list(page, items, height=600)
+
     with pytest.raises(UnsupportedPage, match="重复"):
-        adapter.list_conversations(page, kind="direct")
-    with pytest.raises(UnsupportedPage, match="多个"):
-        adapter.resolve_conversation(page, "contact_a", kind="direct")
-    assert page.evaluate("window.groupClicks") == []
+        DouyinDOMAdapter().select_conversation(page, "direct", "contact_2")
+
+    assert page.evaluate("window.listClicks") == []
 
 
-@pytest.mark.parametrize("changed", ["identity", "type"])
-def test_direct_row_is_reobserved_before_click_when_react_props_change(page, changed):
-    install_direct_list(page)
-    page.evaluate("""changed => {
-        window.addSyntheticDirectRow('raw-thread-a', 'contact_a');
-        const row = document.querySelector('[data-e2e="conversation-item"]');
-        const conversation = row.__reactProps$fixture.children[0].props.children.props.conversation;
-        let reads = 0;
-        const field = changed === 'identity' ? 'toParticipantSecUserId' : 'type';
-        Object.defineProperty(conversation, field, {get() {
-            reads++;
-            return changed === 'identity' ? (reads === 1 ? 'contact_a' : 'contact_b') : (reads === 1 ? 1 : 2);
-        }});
-    }""", changed)
-    with pytest.raises(UnsupportedPage, match="发生变化"):
-        DouyinDOMAdapter().resolve_conversation(page, "contact_a", kind="direct")
-    assert page.evaluate("window.groupClicks") == []
+def test_header_for_another_conversation_after_click_stops(page):
+    install_chat_list(page, synthetic_conversations(6), on_click="wrong")
 
-
-@pytest.mark.parametrize("header_type,header_peer", [(1, "contact_b"), (2, "contact_a")])
-def test_direct_selected_row_cannot_override_an_unrelated_header(page, header_type, header_peer):
-    install_direct_list(page)
-    page.evaluate("""({type, peer}) => {
-        window.addSyntheticDirectRow('raw-thread-a', 'contact_a');
-        const row = document.querySelector('[data-e2e="conversation-item"]');
-        row.onclick = () => {
-            const header = document.querySelector('header'); header.hidden = false;
-            header.__reactProps$fixture = {children: [{props: {conversation: {
-                id: 'raw-thread-a', type, toParticipantSecUserId: peer
-            }}}]};
-        };
-    }""", {"type": header_type, "peer": header_peer})
     with pytest.raises(BrowserError, match="不一致"):
-        DouyinDOMAdapter().resolve_conversation(page, "contact_a", kind="direct")
-    assert page.locator("#editor").inner_text() == ""
+        DouyinDOMAdapter().select_conversation(page, "direct", "contact_1")

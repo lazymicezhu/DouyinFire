@@ -9,7 +9,6 @@ import secrets
 import socket
 import threading
 from dataclasses import asdict, is_dataclass, replace
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -122,8 +121,15 @@ class GuiServer:
             elif parsed.path == "/api/health":
                 self._json(request, {"app": "DouyinFire", "version": __version__, "pid": os.getpid(),
                                      "config_id": hashlib.sha256(str(self.config_path.resolve()).encode()).hexdigest()}, head=head)
+            elif parsed.path == "/api/session":
+                # Same-origin only (Host/Origin/Sec-Fetch checks above, no CORS):
+                # lets an open page recover after the service restarted.
+                self._json(request, {"csrf": self.csrf_token}, head=head)
             elif parsed.path == "/api/state":
                 self._json(request, self.state(), head=head)
+            elif parsed.path == "/api/conversations":
+                user_id = parse_qs(parsed.query).get("user_id", [""])[0]
+                self._json(request, self.conversations(user_id), head=head)
             elif parsed.path == "/api/history":
                 user_id = parse_qs(parsed.query).get("user_id", [""])[0]
                 self._json(request, {"attempts": self.manager.history(user_id)}, head=head)
@@ -207,12 +213,88 @@ class GuiServer:
             return {"config": config, "config_error": config_error,
                     "revision": self._revision(), "manager": self.manager.snapshot(), "service": service}
 
+    def conversations(self, user_id: str) -> dict[str, Any]:
+        """Synced conversations merged with the saved (enabled/configured) ones."""
+        from .tasks import load_conversations
+        config = self._config()
+        user = next((item for item in config.users if item.id == user_id), None)
+        if user is None:
+            raise RequestError("账号不存在", 404)
+        cache = load_conversations(config, user.id)
+        saved = {(c.kind, c.identity): c for c in user.contacts if c.identity}
+        items, seen = [], set()
+        for row in cache["conversations"]:
+            key = (row["kind"], row["identity"])
+            if key in seen or (row["kind"] == "direct" and row["identity"] == user.identity):
+                continue
+            seen.add(key)
+            contact = saved.get(key)
+            items.append({**row, "name": row["name"] or (contact.name if contact else ""),
+                          "contact_id": contact.id if contact else "", "enabled": bool(contact and contact.enabled),
+                          "message": contact.message if contact else "", "synced": True})
+        for key, contact in saved.items():
+            if key not in seen:
+                items.append({"kind": contact.kind, "identity": contact.identity, "name": contact.name, "spark": None,
+                              "time": "", "contact_id": contact.id, "enabled": contact.enabled,
+                              "message": contact.message, "synced": False})
+        return {"user_id": user.id, "synced_at": cache["synced_at"], "items": items}
+
+    def _upsert_contacts(self, user_id: str, targets: Any, changes: dict[str, Any]) -> list[str]:
+        """Create or update saved conversations by identity; returns their contact ids."""
+        from .identities import validate_contact_identity
+        if not isinstance(targets, list) or not targets or len(targets) > 2000:
+            raise RequestError("请选择会话")
+        config = self._config()
+        data = config_to_dict(config)
+        raw_user = next((item for item in data["users"] if item["id"] == user_id), None)
+        if raw_user is None:
+            raise RequestError("账号不存在", 404)
+        ids = []
+        for target in targets:
+            if not isinstance(target, dict):
+                raise RequestError("会话参数无效")
+            kind, identity = target.get("kind"), target.get("identity")
+            name = str(target.get("name") or "").strip()[:80]
+            try:
+                validate_contact_identity(kind, identity, allow_empty=False)
+            except (ValueError, TypeError) as exc:
+                raise RequestError(f"会话身份无效：{exc}") from None
+            if kind == "direct" and identity == raw_user.get("identity"):
+                raise RequestError("不能选择当前账号自己")
+            item = next((c for c in raw_user["contacts"] if c.get("identity") == identity and c.get("kind", "direct") == kind), None)
+            if item is None:
+                item = {"id": uuid4().hex, "name": name or ("群聊" if kind == "group" else "联系人"), "kind": kind,
+                        "identity": identity, "message": "", "enabled": False,
+                        "profile_url": "" if kind == "group" else f"https://www.douyin.com/user/{identity}"}
+                raw_user["contacts"].append(item)
+            elif name:
+                item["name"] = name
+            item.update(changes)
+            ids.append(item["id"])
+        save_config(parse_config(data, base_dir=self.config_path.parent.parent), self.config_path)
+        return ids
+
     def _mutate(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if path == "/api/cancel":
             return {"ok": True, "cancelled": self.manager.cancel()}
+        if path == "/api/conversations/update":
+            # Takes effect immediately; a running job keeps its own snapshot.
+            changes = {}
+            if "enabled" in payload:
+                if not isinstance(payload["enabled"], bool):
+                    raise RequestError("开关参数无效")
+                changes["enabled"] = payload["enabled"]
+            if "message" in payload:
+                if not isinstance(payload["message"], str) or len(payload["message"]) > 1000:
+                    raise RequestError("消息最多 1000 字")
+                changes["message"] = payload["message"].strip()
+            if not changes:
+                raise RequestError("没有要保存的修改")
+            ids = self._upsert_contacts(str(payload.get("user_id", "")), payload.get("targets"), changes)
+            return {"ok": True, "contact_ids": ids}
         if path == "/api/jobs":
             kind = payload.get("kind", "")
-            if kind not in {"login", "check", "bind", "run", "retry", "list_conversations"}:
+            if kind not in {"login", "check", "sync", "run", "retry"}:
                 raise RequestError("未知任务类型")
             self._idle()
             user_id = str(payload.get("user_id", ""))
@@ -220,6 +302,10 @@ class GuiServer:
             if not any(user.id == user_id for user in config.users):
                 raise RequestError("请选择有效账号")
             contact_ids = payload.get("contact_ids")
+            if "targets" in payload:
+                if kind != "run":
+                    raise RequestError("只有发送任务可以指定会话")
+                contact_ids = self._upsert_contacts(user_id, payload["targets"], {})
             if contact_ids is not None and (not isinstance(contact_ids, list) or any(not isinstance(i, str) for i in contact_ids)):
                 raise RequestError("联系人列表无效")
             worker_payload = payload.get("payload", {})
@@ -239,7 +325,10 @@ class GuiServer:
                 raise RequestError("未知后台服务操作")
             self._idle()
             return {"ok": True, "service": self._service(action)}
-        self._idle()
+        # Simple account edits (name, default message, on/off) are safe during a run:
+        # the worker keeps the configuration it started with.
+        if not (path.startswith("/api/users/") and "contacts" not in payload):
+            self._idle()
         self._check_revision(payload)
         config = self._config()
         if path == "/api/users":

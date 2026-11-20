@@ -4,16 +4,15 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
-from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .browser import BrowserError, BrowserInterrupted, DouyinBrowser, LoginRequired, SendUncertain, validate_contact_url
-from .config import AppConfig, ContactConfig, UserConfig, ensure_runtime_dirs
-from .identities import group_conversation_id, validate_contact_identity
+from .browser import BrowserError, BrowserInterrupted, DouyinBrowser, LoginRequired, SendUncertain
+from .config import AppConfig, UserConfig, ensure_runtime_dirs
+from .identities import validate_contact_identity
 from .ledger import Ledger
 from .locking import FileLock
 
@@ -130,82 +129,59 @@ def check_user(config, user, *, progress=None, should_stop=None) -> dict:
             raise
 
 
-def _validate_conversation_result(item, kind, account_identity):
-    if not isinstance(item, dict) or item.get('kind') != kind:
-        raise BrowserError('会话类型或身份无效，请重新读取。')
-    identity = item.get('identity', '')
+def _conversation_cache_path(config, user_id):
+    return config.data_dir / 'conversations' / f'{user_id}.json'
+
+
+def load_conversations(config, user_id) -> dict:
+    """Last synced conversation list for one account; empty when never synced."""
+    path = _conversation_cache_path(config, user_id)
     try:
-        validate_contact_identity(kind, identity, allow_empty=False)
-    except ValueError as exc:
-        raise BrowserError('会话身份无效，请重新读取。') from exc
-    if kind == 'group':
-        if item.get('profile_url'):
-            raise BrowserError('群聊不能使用个人主页，请重新读取。')
-    else:
-        canonical = f'https://www.douyin.com/user/{identity}'
-        if validate_contact_url(canonical) != canonical or item.get('profile_url') != canonical:
-            raise BrowserError('私聊身份与主页不一致，请重新读取。')
-        if identity == account_identity:
-            raise BrowserError('不能把当前账号自己设置为续火花联系人。')
-    if not isinstance(item.get('name'), str) or not item['name'].strip():
-        raise BrowserError('会话名称尚未加载，请重新读取。')
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'synced_at': '', 'conversations': []}
+    rows = []
+    for row in data.get('conversations', []) if isinstance(data, dict) else []:
+        try:
+            validate_contact_identity(row.get('kind'), row.get('identity', ''), allow_empty=False)
+        except (ValueError, AttributeError):
+            continue
+        rows.append({'kind': row['kind'], 'identity': row['identity'], 'name': str(row.get('name') or ''),
+                     'spark': row.get('spark') if type(row.get('spark')) is int else None, 'time': str(row.get('time') or '')})
+    return {'synced_at': str(data.get('synced_at', '')), 'conversations': rows}
 
 
-def list_conversations(config, user, kind='group', *, progress=None, should_stop=None) -> dict:
-    if not user.identity:
-        raise BrowserError('请先登录或检查账号，再读取会话。')
-    if kind not in {'direct', 'group'}:
-        raise BrowserError('请选择私聊或群聊。')
+def sync_conversations(config, user, *, progress=None, should_stop=None) -> dict:
+    """Read every private and group conversation of this account and cache the list."""
     ensure_runtime_dirs(config)
+    setup_logging(config)
+    ledger = Ledger(config.data_dir)
     with _account_lock(config, user):
-        with _browser(config, user, 'list-conversations', progress=progress, should_stop=should_stop) as browser:
-            conversations = browser.list_conversations(kind=kind)
-    if not isinstance(conversations, list):
-        raise BrowserError('没有取得可核实的会话列表。')
-    seen = set()
-    for item in conversations:
-        _validate_conversation_result(item, kind, user.identity)
-        if item['identity'] in seen:
-            raise BrowserError('会话列表含重复身份，请重新读取。')
-        seen.add(item['identity'])
-    return {'kind': kind, 'conversations': conversations}
+        try:
+            with _browser(config, user, 'sync', progress=progress, should_stop=should_stop) as browser:
+                result = browser.sync_conversations()
+        except LoginRequired as exc:
+            ledger.account(user.id, 'needs_login', user.identity, user.name, str(exc))
+            raise
+    account = result['account']
+    if user.identity and account['identity'] != user.identity:
+        raise LoginRequired('浏览器中的账号与已绑定账号不一致，请重新登录。')
+    ledger.account(user.id, 'ready', account['identity'], account.get('name', user.name))
+    conversations = [row for row in result['conversations'] if row['identity'] != account['identity']]
+    path = _conversation_cache_path(config, user.id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_suffix('.tmp')
+    synced_at = _now()
+    temporary.write_text(json.dumps({'synced_at': synced_at, 'account': account, 'conversations': conversations},
+                                    ensure_ascii=False), encoding='utf-8')
+    temporary.chmod(0o600)
+    temporary.replace(path)
+    return {'identity': account['identity'], 'name': account.get('name', ''), 'synced_at': synced_at,
+            'count': len(conversations)}
 
 
-def bind_contact(config, user, contact: ContactConfig, *, identity='', progress=None, should_stop=None) -> dict:
-    if not user.identity:
-        raise BrowserError('请先登录或检查账号，再核对联系人。')
-    if contact.kind not in {'direct', 'group'}:
-        raise BrowserError('请选择私聊或群聊。')
-    ensure_runtime_dirs(config)
-    with _account_lock(config, user):
-        with _browser(config, user, 'bind', progress=progress, should_stop=should_stop) as browser:
-            if contact.kind == 'group':
-                selected = identity or contact.identity
-                try:
-                    group_conversation_id(selected)
-                except ValueError as exc:
-                    raise BrowserError('请先从群聊列表中选择要绑定的群。') from exc
-                result = browser.resolve_conversation(selected, kind='group')
-                if result.get('identity') != selected or result.get('kind') != 'group' or result.get('profile_url'):
-                    raise BrowserError('群聊页面与所选群身份不一致，未保存绑定。')
-                _validate_conversation_result(result, 'group', user.identity)
-                return result
-            if identity:
-                if identity == user.identity:
-                    raise BrowserError('不能把当前账号自己设置为续火花联系人。')
-                result = browser.resolve_conversation(identity, kind='direct')
-                if result.get('identity') != identity or result.get('kind') != 'direct':
-                    raise BrowserError('私聊页面与所选联系人身份不一致，未保存绑定。')
-                _validate_conversation_result(result, 'direct', user.identity)
-                return result
-            browser.verify_session()
-            result = browser.resolve_contact(contact.profile_url)
-            if result['identity'] == user.identity:
-                raise BrowserError('不能把当前账号自己设置为续火花联系人。')
-            return {**result, 'kind': 'direct'}
-
-
-def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=None, source='manual', video_url='') -> RunResult:
+def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=None, source='manual', video_url='',
+            on_result=None) -> RunResult:
     ensure_runtime_dirs(config)
     setup_logging(config)
     run_id = uuid4().hex
@@ -214,14 +190,17 @@ def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=N
     for user in config.enabled_users:
         if should_stop and should_stop():
             break
-        results.append(run_user(config, user, run_id, progress, reset_progress, should_stop, source=source, video_url=video_url))
+        results.append(run_user(config, user, run_id, progress, reset_progress, should_stop, source=source,
+                                video_url=video_url, on_result=on_result))
     result = RunResult(run_id, started, _now(), results)
     _write_run_record(config, result)
     return result
 
 
 def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
-             progress=None, reset_progress=None, should_stop=None, source='manual', video_url='') -> UserRunResult:
+             progress=None, reset_progress=None, should_stop=None, source='manual', video_url='',
+             on_result=None) -> UserRunResult:
+    """One browser for the whole run; contacts are handled one after another in the web chat."""
     ensure_runtime_dirs(config)
     setup_logging(config)
     run_id = run_id or uuid4().hex
@@ -229,38 +208,61 @@ def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
     results = []
     ledger = Ledger(config.data_dir)
     contacts = [c for c in user.contacts if c.enabled]
+
+    def emit(result):
+        results.append(result)
+        if on_result:
+            try:
+                on_result({**asdict(result), 'user_id': user.id})
+            except Exception:
+                logging.warning('Could not report a contact result', exc_info=True)
+        return result
+
+    def cancel_rest(rest, status, reason):
+        for c in rest:
+            emit(_result(c, status, reason))
+
     try:
         with _account_lock(config, user):
             ledger.recover(user.id)
             if not user.identity:
-                raise LoginRequired('请先在网页中登录或检查该账号。')
+                raise LoginRequired('请先在网页中登录该账号。')
             if not contacts:
-                raise BrowserError('请先添加并启用联系人。')
+                raise BrowserError('还没有开启任何会话。请在列表里打开要续火花的会话。')
             with _browser(config, user, run_id, progress=progress, should_stop=should_stop) as browser:
+                if progress:
+                    progress('open_chat', 'running', '打开抖音私信')
                 identity = browser.verify_session()
                 if identity['identity'] != user.identity:
                     raise LoginRequired('浏览器中的账号与已绑定账号不一致，请重新登录。')
                 ledger.account(user.id, 'ready', identity['identity'], identity.get('name', user.name))
+                video = None
+                if video_url:
+                    if progress:
+                        progress('open_video', 'running', '解析视频链接')
+                    video = browser.resolve_video(video_url)
                 for index, contact in enumerate(contacts):
                     if reset_progress:
                         reset_progress()
                     if should_stop and should_stop():
-                        results.extend(_result(c, 'cancelled', '已停止，未发送') for c in contacts[index:])
+                        cancel_rest(contacts[index:], 'cancelled', '已停止，未发送')
                         break
-                    result = _send_contact(browser, config, user, contact, run_id, ledger, source=source, video_url=video_url)
-                    results.append(result)
-                    if result.status == 'uncertain':
-                        results.extend(_result(c, 'cancelled', '已有发送结果待核实，本次停止后续任务') for c in contacts[index + 1:])
+                    if progress:
+                        progress('contact', 'running', contact.name, contact_id=contact.id, index=index + 1, total=len(contacts))
+                    result = emit(_send_contact(browser, config, user, contact, run_id, ledger, source=source,
+                                                video_url=video_url, video=video))
+                    if result.status == 'uncertain' and not result.skipped:
+                        cancel_rest(contacts[index + 1:], 'cancelled', '有一条结果待核实，为安全起见本次停止后续发送')
                         break
                     if index < len(contacts) - 1 and not _sleep_interruptible(config.schedule.min_contact_interval_seconds, should_stop):
-                        results.extend(_result(c, 'cancelled', '已停止，未发送') for c in contacts[index + 1:])
+                        cancel_rest(contacts[index + 1:], 'cancelled', '已停止，未发送')
                         break
     except Exception as exc:
         status = 'cancelled' if isinstance(exc, BrowserInterrupted) else 'failed'
         if isinstance(exc, LoginRequired):
             ledger.account(user.id, 'needs_login', user.identity, user.name, str(exc))
         completed = {r.contact_id for r in results}
-        results.extend(_result(c, status, str(exc)) for c in contacts if c.id not in completed)
+        cancel_rest([c for c in contacts if c.id not in completed], status, str(exc))
         if not contacts:
             results.append(ContactResult('', False, str(exc), status=status))
         logging.warning('User task %s stopped: %s', user.id, type(exc).__name__)
@@ -274,22 +276,19 @@ def _result(contact, status, reason='', *, skipped=False, attempt_id=''):
                          contact.profile_url, status, contact.id, attempt_id)
 
 
-def _send_contact(browser, config, user, contact, run_id, ledger, source='manual', video_url=''):
-    if not contact.identity or (contact.kind == 'direct' and not contact.profile_url):
-        reason = '请先从群聊列表选择并核实绑定此群。' if contact.kind == 'group' else '请先从私聊列表选择并核实绑定此联系人。'
-        return _result(contact, 'failed', reason)
+def _send_contact(browser, config, user, contact, run_id, ledger, source='manual', video_url='', video=None):
     try:
         validate_contact_identity(contact.kind, contact.identity, allow_empty=False)
         if contact.kind == 'group' and contact.profile_url:
-            raise ValueError('群聊不能使用个人主页链接，请重新绑定。')
+            raise ValueError('群聊不能使用个人主页链接。')
     except ValueError as exc:
-        return _result(contact, 'failed', str(exc))
+        return _result(contact, 'failed', f'会话身份无效，请重新同步会话：{exc}')
     if contact.kind == 'direct' and contact.identity == user.identity:
-        return _result(contact, 'failed', '联系人不能是当前账号自己。')
+        return _result(contact, 'failed', '不能给当前账号自己发送。')
     # A manual run with a video link shares only that video card, no text.
-    message = f'[分享视频] {video_url}' if video_url else (contact.message or user.message)
+    message = f'[分享视频] {video[0]}' if video else (contact.message or user.message)
     if not message.strip():
-        return _result(contact, 'failed', '消息内容不能为空。')
+        return _result(contact, 'failed', '还没有设置要发送的文字。')
     attempt, owned = ledger.claim(user, contact, _day(config), message, source=source)
     attempt_id = attempt['id']
     if not owned:
@@ -297,7 +296,7 @@ def _send_contact(browser, config, user, contact, run_id, ledger, source='manual
             return _result(contact, 'confirmed', '今天已确认发送，跳过重复任务', skipped=True, attempt_id=attempt_id)
         if attempt.get('manual_only'):
             return _result(contact, 'skipped', '人工核实后仅允许手动重试，已跳过定时任务', skipped=True, attempt_id=attempt_id)
-        return _result(contact, 'uncertain', '已有发送结果待核实，请先核实历史记录', skipped=True, attempt_id=attempt_id)
+        return _result(contact, 'uncertain', '上一次结果还待核实，请先在历史记录里核实', skipped=True, attempt_id=attempt_id)
     dispatched = False
 
     def before_send():
@@ -308,19 +307,16 @@ def _send_contact(browser, config, user, contact, run_id, ledger, source='manual
         dispatched = True
 
     try:
-        if video_url:
-            evidence = browser.share_video(contact.name, video_url, attempt_id,
-                                           profile_url=contact.profile_url, identity=contact.identity,
+        if video:
+            evidence = browser.share_video(contact.name, video[0], video[1], identity=contact.identity,
                                            kind=contact.kind, before_send=before_send)
         else:
-            evidence = browser.send_message(contact.name, message, attempt_id,
-                                            profile_url=contact.profile_url, identity=contact.identity,
-                                            kind=contact.kind,
-                                            before_send=before_send)
+            evidence = browser.send_message(contact.name, message, identity=contact.identity,
+                                            kind=contact.kind, before_send=before_send)
         if not dispatched or not isinstance(evidence, dict) or evidence.get('status') != 'confirmed':
             raise BrowserError('浏览器没有提供可核实的发送成功证据。')
         ledger.transition(attempt_id, 'confirmed', evidence=evidence)
-        return _result(contact, 'confirmed', '平台已确认发送', attempt_id=attempt_id)
+        return _result(contact, 'confirmed', '已发送，平台已确认', attempt_id=attempt_id)
     except Exception as exc:
         # A database write can commit and then raise during cleanup. Read back
         # durable truth before choosing a recovery state or reporting failure.
@@ -329,7 +325,7 @@ def _send_contact(browser, config, user, contact, run_id, ledger, source='manual
         except Exception:
             stored = {}
         if stored.get('status') == 'confirmed':
-            return _result(contact, 'confirmed', '平台已确认发送', attempt_id=attempt_id)
+            return _result(contact, 'confirmed', '已发送，平台已确认', attempt_id=attempt_id)
         if dispatched or isinstance(exc, SendUncertain) or stored.get('status') in {'dispatching', 'uncertain'}:
             status = 'uncertain'
         else:

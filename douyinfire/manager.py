@@ -9,7 +9,7 @@ import signal
 import threading
 import time
 from dataclasses import asdict, is_dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -34,36 +34,35 @@ def worker_main(config, kind, user_id, contact_ids, payload, cancel, output):
     if hasattr(os, 'setsid'):
         os.setsid()
         output.put({'type': 'worker_started', 'pid': os.getpid(), 'pgid': os.getpgrp()})
-    from .tasks import run_all, run_user, login_user, check_user, bind_contact, list_conversations
+    from .tasks import run_all, run_user, login_user, check_user, sync_conversations
     from .browser import BrowserInterrupted
 
-    def progress(step, status, detail=''):
-        output.put({'type': 'progress', 'progress': {'step': step, 'status': status, 'detail': detail}})
+    def progress(step, status, detail='', **extra):
+        output.put({'type': 'progress', 'progress': {'step': step, 'status': status, 'detail': detail, **extra}})
+
+    def on_result(result):
+        output.put({'type': 'contact_result', 'result': result})
 
     try:
         user = config.user(user_id) if user_id else None
         if kind in {'run', 'retry'}:
             if user and contact_ids is not None:
-                user = replace(user, contacts=[c for c in user.contacts if c.id in contact_ids])
+                # An explicit selection runs exactly those conversations, enabled or not.
+                user = replace(user, contacts=[replace(c, enabled=True) for c in user.contacts if c.id in contact_ids])
                 if not user.contacts:
-                    raise ValueError('没有可运行的联系人。')
+                    raise ValueError('没有可运行的会话。')
             source = payload.get('_source', 'manual')
             video_url = payload.get('video_url', '') if kind == 'run' and source != 'scheduled' else ''
-            result = (run_user(config, user, progress=progress, should_stop=cancel.is_set, source=source, video_url=video_url)
-                      if user else run_all(config, progress=progress, should_stop=cancel.is_set, source=source, video_url=video_url))
+            result = (run_user(config, user, progress=progress, should_stop=cancel.is_set, source=source,
+                               video_url=video_url, on_result=on_result)
+                      if user else run_all(config, progress=progress, should_stop=cancel.is_set, source=source,
+                                           video_url=video_url, on_result=on_result))
         elif kind == 'login':
             result = login_user(config, user, progress=progress, should_stop=cancel.is_set)
         elif kind == 'check':
             result = check_user(config, user, progress=progress, should_stop=cancel.is_set)
-        elif kind == 'list_conversations':
-            result = list_conversations(config, user, kind=payload['kind'], progress=progress, should_stop=cancel.is_set)
-        elif kind == 'bind':
-            contact = next((c for c in user.contacts if c.id == payload.get('contact_id')), None)
-            if contact is None:
-                raise ValueError('请先保存联系人，再核对主页。')
-            result = bind_contact(config, user, contact, identity=payload.get('identity', ''),
-                                  progress=progress, should_stop=cancel.is_set)
-            result['contact_id'] = contact.id
+        elif kind == 'sync':
+            result = sync_conversations(config, user, progress=progress, should_stop=cancel.is_set)
         else:
             raise ValueError('不支持的任务类型。')
         if is_dataclass(result):
@@ -85,7 +84,7 @@ class TaskManager:
         self._schedule_enabled = schedule
         self._active = None
         self._last = dict(running=False, kind='', user_id='', job_id='', message='就绪', error='', result=None,
-                          progress={}, started_at='', ended_at='')
+                          progress={}, current={}, live=[], video=False, started_at='', ended_at='')
         # Recover only profiles whose cross-process locks are currently free.
         self._recover(config)
         self._thread = threading.Thread(target=self._watch, daemon=True, name='douyinfire-supervisor')
@@ -124,15 +123,17 @@ class TaskManager:
                 raise ValueError('后台正在退出。')
             if self._active:
                 raise ValueError('已有任务正在运行，请等待或停止。')
-            if kind not in {'login', 'check', 'bind', 'run', 'retry', 'list_conversations'}:
+            if kind not in {'login', 'check', 'sync', 'run', 'retry'}:
                 raise ValueError('无效的任务类型。')
             config = load_config(self.config_path)
             payload = payload or {}
             if not isinstance(payload, dict):
                 raise ValueError('任务参数必须是对象。')
             user = config.user(user_id) if user_id else None
-            if kind in {'login', 'check', 'bind', 'retry', 'list_conversations'} and user is None:
+            if kind in {'login', 'check', 'sync', 'retry'} and user is None:
                 raise ValueError('请先选择账号。')
+            if kind == 'sync' and not user.identity:
+                raise ValueError('请先登录这个账号，再同步会话。')
             if contact_ids is not None:
                 if not isinstance(contact_ids, list) or user is None:
                     raise ValueError('联系人参数不正确。')
@@ -154,17 +155,7 @@ class TaskManager:
                                          and r.get('kind') == current[r['contact_id']].kind)
                 contact_ids = [c.id for c in user.contacts if c.enabled and c.id in retry_ids]
                 if not contact_ids:
-                    raise ValueError('今天没有可重试的失败项；新绑定或更换对象后请使用“立即执行”。待核实任务须先人工核实。')
-            if kind in {'bind', 'list_conversations'}:
-                contact = next((c for c in user.contacts if c.id == payload.get('contact_id')), None)
-                if contact is None:
-                    raise ValueError('请先保存联系人，再核对。')
-                if kind == 'list_conversations':
-                    if payload.get('kind') not in {'direct', 'group'} or payload['kind'] != contact.kind:
-                        raise ValueError('请先保存正确的联系人类型，再读取会话。')
-                elif contact.kind == 'group' or 'identity' in payload:
-                    from .identities import validate_contact_identity
-                    validate_contact_identity(contact.kind, payload.get('identity', ''), allow_empty=False)
+                    raise ValueError('今天没有可重试的失败项。待核实的任务要先在历史记录里核实。')
             if 'video_url' in payload:
                 if kind != 'run' or payload.get('_source') == 'scheduled':
                     raise ValueError('只有“立即执行”可以分享视频。')
@@ -187,9 +178,10 @@ class TaskManager:
             job_id = uuid4().hex
             self._active = {'process': process, 'cancel': cancel, 'queue': output, 'config': config,
                             'kind': kind, 'user_id': user_id, 'job_id': job_id, 'payload': payload, 'cancel_at': None, 'finished': None, 'pgid': None,
-                            'deadline': time.monotonic() + (600 if kind in {'login','check','bind','list_conversations'} else max(600, sum(len(u.contacts) for u in config.users) * 180))}
+                            'deadline': time.monotonic() + (600 if kind in {'login', 'check', 'sync'} else max(600, sum(len(u.contacts) for u in config.users) * 180))}
             self._last = dict(running=True, kind=kind, user_id=user_id, job_id=job_id, message='正在运行', error='', result=None,
-                              progress={}, started_at=_now(), ended_at='')
+                              progress={}, current={}, live=[], video=bool(payload.get('video_url')),
+                              started_at=_now(), ended_at='')
             return self.snapshot()
 
     def cancel(self):
@@ -213,11 +205,8 @@ class TaskManager:
     def _finish(self, active, outcome):
         result = outcome.get('result')
         error = outcome.get('error', '')
-        if outcome.get('cancelled') and active['kind'] == 'list_conversations':
+        if outcome.get('cancelled') and active['kind'] == 'sync':
             result = None
-        if isinstance(result, dict) and active['kind'] in {'bind', 'list_conversations'}:
-            result = {**result, 'user_id': active['user_id'], 'contact_id': active['payload'].get('contact_id', ''),
-                      'job_id': active.get('job_id', '')}
         if isinstance(result, dict) and active['kind'] in {'run', 'retry'}:
             result = copy.deepcopy(result)
             for previous in result.get('users', [result]):
@@ -229,34 +218,16 @@ class TaskManager:
                     contact = contacts.get(row.get('contact_id'))
                     if contact is not None:
                         row.update(recipient=contact.identity, kind=contact.kind)
-        if not error and result and not outcome.get('cancelled') and active['kind'] in {'login', 'check', 'bind'}:
+        if not error and result and not outcome.get('cancelled') and active['kind'] in {'login', 'check'}:
             try:
                 config = load_config(self.config_path)
                 user = config.user(active['user_id'])
                 identity = result.get('identity', '')
                 if not identity:
                     raise ValueError('页面没有提供可核实的身份，未保存。')
-                if active['kind'] == 'bind':
-                    contact = next(c for c in user.contacts if c.id == result['contact_id'])
-                    started_contact = next(c for c in active['config'].user(user.id).contacts if c.id == contact.id)
-                    result_kind = result.get('kind', 'direct')
-                    if contact.kind != started_contact.kind or result_kind != contact.kind:
-                        raise ValueError('联系人类型已变化，请重新核实绑定。')
-                    if contact.kind == 'group':
-                        from .identities import group_conversation_id
-                        group_conversation_id(identity)
-                    if active['payload'].get('identity') and identity != active['payload']['identity']:
-                        raise ValueError('核实的会话与所选会话不一致，未保存。')
-                    if any(c.id != contact.id and c.identity == identity for c in user.contacts):
-                        raise ValueError('该联系人已经存在，请勿重复添加。')
-                    contact.identity = identity
-                    contact.profile_url = '' if contact.kind == 'group' else result['profile_url']
-                    if result.get('name'):
-                        contact.name = result['name']
-                else:
-                    if any(u.id != user.id and u.identity == identity for u in config.users):
-                        raise ValueError('此抖音账号已经绑定在另一个本地账号中。')
-                    user.identity = identity
+                if any(u.id != user.id and u.identity == identity for u in config.users):
+                    raise ValueError('此抖音账号已经绑定在另一个本地账号中。')
+                user.identity = identity
                 save_config(config, self.config_path)
             except Exception as exc:
                 error = str(exc)
@@ -348,7 +319,13 @@ class TaskManager:
                     and self._safe_worker_group(active['process'], event.get('pgid'))):
                 active['pgid'] = event['pgid']
         elif kind == 'progress':
-            self._last['progress'] = event.get('progress', {})
+            progress = event.get('progress', {})
+            self._last['progress'] = progress
+            if isinstance(progress, dict) and progress.get('step') == 'contact':
+                self._last['current'] = progress
+        elif kind == 'contact_result':
+            if isinstance(event.get('result'), dict) and len(self._last.get('live', [])) < 2000:
+                self._last.setdefault('live', []).append(event['result'])
         elif kind == 'finished':
             active['finished'] = event
 

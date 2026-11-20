@@ -16,6 +16,10 @@ from .identities import group_conversation_id, group_identity
 # The real signed-in headless session reached /jingxuan; the bare root routed
 # the same profile to a verification interstitial. Use the observed entry route.
 DOUYIN_URL = "https://www.douyin.com/jingxuan"
+# All sending happens inside the web chat page; it loads every conversation in a
+# virtualized list and opens a conversation in place (observed 2026-11-20).
+CHAT_URL = "https://www.douyin.com/chat"
+PRE_SUBMIT_ATTEMPTS = 3
 _PROFILE_HOSTS = frozenset({"www.douyin.com", "douyin.com"})
 _CONTACT_HOSTS = _PROFILE_HOSTS | {"v.douyin.com"}
 _IDENTITY = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
@@ -41,6 +45,14 @@ class SendUncertain(BrowserError):
     """Submission may have happened; do not retry automatically."""
 
 
+class DraftPresent(BrowserError):
+    """The conversation already holds a draft we must not overwrite."""
+
+
+class TargetMissing(BrowserError):
+    """The target conversation or share recipient does not exist on the page."""
+
+
 class PageAdapter(Protocol):
     """Page observations and actions, separated from submission bookkeeping.
 
@@ -51,10 +63,10 @@ class PageAdapter(Protocol):
     """
 
     def read_account(self, page: Any) -> dict[str, str] | None: ...
-    def read_contact(self, page: Any) -> dict[str, str]: ...
-    def list_conversations(self, page: Any, kind: str = "group") -> list[dict[str, str]]: ...
-    def resolve_conversation(self, page: Any, identity: str, kind: str = "group") -> dict[str, str]: ...
-    def open_conversation(self, page: Any, identity: str) -> None: ...
+    def session_account(self, page: Any) -> dict[str, str] | None: ...
+    def chat_ready(self, page: Any) -> bool: ...
+    def scan_conversations(self, page: Any) -> list[dict[str, Any]]: ...
+    def select_conversation(self, page: Any, kind: str, identity: str) -> None: ...
     def conversation_identity(self, page: Any) -> str: ...
     def prepare_message(self, page: Any, message: str) -> None: ...
     def message_snapshot(self, page: Any) -> set[str]: ...
@@ -71,8 +83,39 @@ class DouyinDOMAdapter:
     Historical receipts establish a schema, not a live-send acceptance test.
     """
 
-    _DIALOG = "[data-e2e='im-dialog']"
-    _HEADER = _DIALOG + " .StackLayoutStackChatHeaderuser"
+    # /chat page layout (observed 2026-11-20): the right panel holds the header,
+    # the message list and the input; the left panel holds the conversation list.
+    _DIALOG = ".componentsRightPanelwrapper"
+    _HEADER = _DIALOG + " .RightPanelHeaderuser"
+    _SEND_BUTTON = _DIALOG + " [data-e2e='msg-input'] .e2e-send-msg-btn"
+    _CONV_SCAN = r"""(want) => {
+        const w = document.querySelector('.conversationConversationListwrapper');
+        if (!w) return null;
+        document.querySelectorAll('[data-df-conv]').forEach(e => e.removeAttribute('data-df-conv'));
+        const rows = []; let marked = 0;
+        for (const e of w.querySelectorAll("[data-e2e='conversation-item']")) {
+            const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
+            const c = e[key]?.children?.[0]?.props?.children?.props?.conversation;
+            if (!c) { rows.push(null); continue; }
+            const id = typeof c.id === 'string' ? c.id : (typeof c.id === 'number' && Number.isSafeInteger(c.id) ? String(c.id) : null);
+            const direct = typeof c.toParticipantSecUserId === 'string' ? c.toParticipantSecUserId : '';
+            const names = e.querySelectorAll('.conversationConversationItemtitle');
+            // Rendered lines: name, [spark days], time, preview, [unread].
+            const lines = (e.innerText || '').split('\n').map(s => s.trim()).filter(Boolean);
+            const spark = lines.length >= 3 && /^[0-9]{1,5}$/.test(lines[1]) ? Number(lines[1]) : null;
+            rows.push({type: c.type, id, direct_id: direct,
+                       name: names.length === 1 ? names[0].innerText.trim() : null,
+                       spark, time: lines[spark === null ? 1 : 2] || ''});
+            if (want && c.type === want.type && (want.type === 1 ? direct === want.id : id === want.id)) {
+                e.setAttribute('data-df-conv', '1'); marked++;
+            }
+        }
+        return {rows, marked, top: w.scrollTop, height: w.clientHeight, total: w.scrollHeight};
+    }"""
+    _CONV_SCROLL = """(y) => {
+        const w = document.querySelector('.conversationConversationListwrapper');
+        if (w) w.scrollTop = y;
+    }"""
     _EDITOR = _DIALOG + " [data-e2e='msg-input'] [contenteditable='true'][data-slate-editor]"
     _EDITOR_TEXT = """element => {
         // innerText adds an extra newline for Chromium's <div><br></div>.
@@ -101,31 +144,11 @@ class DouyinDOMAdapter:
         }
         return read(element);
     }"""
-    _HEADER_ID = """e => {
-        const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
-        return e[key]?.children?.[0]?.props?.conversation?.toParticipantSecUserId ?? null;
-    }"""
-    _LIST_ID = """e => {
-        const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
-        return e[key]?.children?.[0]?.props?.children?.props?.conversation?.toParticipantSecUserId ?? null;
-    }"""
     _HEADER_TARGET = """e => {
         const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
         const c = e[key]?.children?.[0]?.props?.conversation;
         if (!c) return null;
         return {type: c.type, id: c.id, direct_id: c.toParticipantSecUserId};
-    }"""
-    _LIST_CONVERSATION = """e => {
-        const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
-        const c = e[key]?.children?.[0]?.props?.children?.props?.conversation;
-        if (!c) return null;
-        const names = e.querySelectorAll('.conversationConversationItemtitle');
-        return {type: c.type, id: c.id, direct_id: c.toParticipantSecUserId,
-                name: names.length === 1 ? names[0].innerText : null};
-    }"""
-    _BUTTON_READY = """e => {
-        const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
-        return typeof e[key]?.onClick === 'function';
     }"""
     _MESSAGES = """elements => elements.map(e => {
         const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
@@ -263,182 +286,141 @@ class DouyinDOMAdapter:
         except (KeyError, TypeError, ValueError, AttributeError):
             return False
 
-    def read_contact(self, page: Any) -> dict[str, str]:
-        identity = _profile_identity(page.url)
-        # Observed on the actual profile: other h1s belong to surrounding content.
-        heading = _one_visible(page.locator("[data-e2e='user-info'] h1"))
-        if not identity or heading is None:
-            raise UnsupportedPage("联系人主页缺少可核对的身份或姓名，请检查主页链接。")
-        name = heading.inner_text(timeout=1000).strip()
-        if not name:
-            raise UnsupportedPage("联系人主页尚未显示姓名，请稍后重试。")
-        return {"identity": identity, "name": name, "profile_url": _canonical_profile(identity)}
-
-    def _loaded_conversations(self, page: Any) -> list[tuple[Any, dict[str, Any]]] | None:
-        items = page.locator("[data-e2e='conversation-item']")
-        if items.count() > 200:
-            raise UnsupportedPage("当前已加载会话过多，请在抖音打开目标会话后重试。")
-        rows = []
-        for index in range(items.count()):
-            self._check_interrupted()
-            item = items.nth(index)
-            if not item.is_visible():
-                continue
-            value = item.evaluate(self._LIST_CONVERSATION)
-            if not isinstance(value, dict):
-                return None
-            rows.append((item, value))
-        return rows or None
-
-    def _open_message_list(self, page: Any) -> list[tuple[Any, dict[str, Any]]]:
-        if _one_visible(page.locator(self._DIALOG)) is None:
-            # The visible entry wrapper has no handler. Its observed child does.
-            selector = "[data-e2e='im-entry'] [data-e2e='something-button']"
-
-            def entry_ready() -> Any:
-                button = _one_visible(page.locator(selector))
-                return button if button is not None and button.evaluate(self._BUTTON_READY) else None
-
-            entry = self._wait(page, entry_ready)
-            self._check_interrupted()
-            entry.click(timeout=1500)
-        return self._wait(page, lambda: self._loaded_conversations(page))
-
-    @staticmethod
-    def _group_candidate(value: dict[str, Any]) -> dict[str, str]:
-        try:
-            identity = group_identity(value.get("id"))
-        except (ValueError, TypeError) as exc:
-            raise UnsupportedPage("页面缺少可靠的群聊会话标识，已停止操作。") from exc
-        return _validated_group({"kind": "group", "identity": identity, "name": value.get("name"), "profile_url": ""})
+    def session_account(self, page: Any) -> dict[str, str] | None:
+        """Signed-in account from the current document; None while still loading."""
+        account = self._rendered_account(page)
+        if account is None:
+            raise LoginRequired("抖音登录已失效，请在网页上点「登录」重新登录。")
+        if account is False:
+            return None
+        return self._record_account(account)
 
     def _current_account_identity(self, page: Any) -> str:
         account = self._rendered_account(page)
         if not account:
-            raise LoginRequired("无法核对当前账号，请重新登录后选择联系人。")
+            raise LoginRequired("无法核对当前账号，请重新登录。")
         return self._record_account(account)["identity"]
 
-    @staticmethod
-    def _direct_candidate(value: dict[str, Any], account_id: str) -> dict[str, str] | None:
-        identity, name = value.get("direct_id"), value.get("name")
-        if (
-            not isinstance(identity, str) or not _IDENTITY.fullmatch(identity)
-            or identity in {account_id, "self", "me"}
-            or not isinstance(name, str) or not name.strip()
-        ):
+    def _scan(self, page: Any, want: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        result = page.evaluate(self._CONV_SCAN, want)
+        if result is None:
             return None
-        return {"kind": "direct", "identity": identity, "name": name.strip(), "profile_url": _canonical_profile(identity)}
+        if (
+            not isinstance(result, dict) or not isinstance(result.get("rows"), list) or len(result["rows"]) > 500
+            or any(type(result.get(key)) not in (int, float) for key in ("marked", "top", "height", "total"))
+        ):
+            raise UnsupportedPage("会话列表结构已变化，已停止操作。")
+        return result
 
-    def list_conversations(self, page: Any, kind: str = "group") -> list[dict[str, str]]:
-        if kind not in {"direct", "group"}:
-            raise BrowserError("请选择有效的联系人类型。")
-        account_id = self._current_account_identity(page) if kind == "direct" else ""
-        rows = self._open_message_list(page)
-        candidates = []
-        expected_type = 1 if kind == "direct" else 2
-        for _, value in rows:
-            if type(value.get("type")) is not int or value["type"] != expected_type:
-                continue
-            candidate = self._direct_candidate(value, account_id) if kind == "direct" else self._group_candidate(value)
-            if candidate is not None:
-                candidates.append(candidate)
-        if len({item["identity"] for item in candidates}) != len(candidates):
-            raise UnsupportedPage("页面出现重复的会话身份，已停止绑定。")
-        return candidates
+    def chat_ready(self, page: Any) -> bool:
+        result = self._scan(page)
+        return bool(result and any(isinstance(row, dict) for row in result["rows"]))
 
-    def resolve_conversation(self, page: Any, identity: str, kind: str = "group") -> dict[str, str]:
+    def _scroll_list(self, page: Any, top: float) -> None:
+        self._check_interrupted()
+        page.evaluate(self._CONV_SCROLL, max(0, int(top)))
+
+    def _walk_list(self, page: Any, want: dict[str, Any] | None, visit: Callable[[dict[str, Any]], bool]) -> bool:
+        """Scroll the virtualized list from the top; stop when visit returns True or at the end."""
+        self._wait(page, lambda: self.chat_ready(page), seconds=60)
+        self._scroll_list(page, 0)
+        page.wait_for_timeout(300)
+        for _ in range(500):
+            self._check_interrupted()
+            result = self._scan(page, want)
+            if result is None:
+                raise UnsupportedPage("会话列表已消失，已停止操作。")
+            if visit(result):
+                return True
+            if result["top"] + result["height"] >= result["total"] - 2:
+                # Older conversations load when the end is reached.
+                page.wait_for_timeout(1500)
+                again = self._scan(page, want)
+                if again is None:
+                    raise UnsupportedPage("会话列表已消失，已停止操作。")
+                if visit(again):
+                    return True
+                if again["total"] <= result["total"]:
+                    return False
+            self._scroll_list(page, result["top"] + max(150, int(result["height"] * 0.7)))
+            page.wait_for_timeout(350)
+        raise UnsupportedPage("会话列表过长，无法完整读取。")
+
+    @staticmethod
+    def _candidate(row: Any, account_id: str) -> dict[str, Any] | None:
+        if not isinstance(row, dict) or type(row.get("type")) is not int:
+            return None
+        name = row.get("name") if isinstance(row.get("name"), str) else ""
+        spark = row.get("spark") if type(row.get("spark")) is int and 0 <= row["spark"] < 100000 else None
+        when = row.get("time") if isinstance(row.get("time"), str) else ""
+        if row["type"] == 2:
+            try:
+                identity = group_identity(row.get("id"))
+            except (ValueError, TypeError):
+                return None
+            kind = "group"
+        elif row["type"] == 1:
+            identity = row.get("direct_id")
+            if not isinstance(identity, str) or not _IDENTITY.fullmatch(identity) or identity in {account_id, "self", "me"}:
+                return None
+            kind = "direct"
+        else:
+            return None
+        return {"kind": kind, "identity": identity, "name": name.strip()[:80], "spark": spark, "time": when.strip()[:20]}
+
+    def scan_conversations(self, page: Any) -> list[dict[str, Any]]:
+        account_id = self._current_account_identity(page)
+        found: dict[str, dict[str, Any]] = {}
+
+        def visit(result: dict[str, Any]) -> bool:
+            for row in result["rows"]:
+                candidate = self._candidate(row, account_id)
+                if candidate is None:
+                    continue
+                previous = found.get(candidate["identity"])
+                if previous is None or (not previous["name"] and candidate["name"]):
+                    found[candidate["identity"]] = candidate
+            if len(found) > 2000:
+                raise UnsupportedPage("会话数量超出可处理范围。")
+            return False
+
+        self._walk_list(page, None, visit)
+        self._scroll_list(page, 0)
+        return list(found.values())
+
+    def select_conversation(self, page: Any, kind: str, identity: str) -> None:
         _validate_target_identity(kind, identity)
-        account_id = self._current_account_identity(page) if kind == "direct" else ""
-        if kind == "direct" and identity in {account_id, "self", "me"}:
-            raise BrowserError("不能将当前账号自己作为私聊联系人。")
-        expected_type = 1 if kind == "direct" else 2
-        field = "direct_id" if kind == "direct" else "id"
-        raw_id = identity if kind == "direct" else group_conversation_id(identity)
-        rows = self._open_message_list(page)
-        matches = [(item, value) for item, value in rows
-                   if type(value.get("type")) is int and value["type"] == expected_type and value.get(field) == raw_id]
-        if not matches:
-            raise BrowserError("当前已加载会话中找不到这个联系人，请先在抖音打开目标会话，再刷新列表。")
-        if len(matches) != 1:
-            raise UnsupportedPage("联系人身份对应多个可见会话，已停止操作。")
-        item, value = matches[0]
-        candidate = self._direct_candidate(value, account_id) if kind == "direct" else self._group_candidate(value)
-        if candidate is None:
-            raise UnsupportedPage("联系人身份或名称不完整，请重新选择。")
-        refreshed = item.evaluate(self._LIST_CONVERSATION)
-        if not isinstance(refreshed, dict) or refreshed.get(field) != raw_id or type(refreshed.get("type")) is not int or refreshed["type"] != expected_type:
-            raise UnsupportedPage("会话列表发生变化，请重新选择。")
-        self._check_interrupted()
-        item.click(timeout=1500)
-
-        def ready() -> bool:
-            if _one_visible(page.locator(self._HEADER)) is None:
-                return False
-            if self.conversation_identity(page) != identity:
-                raise BrowserError("打开的会话身份与所选联系人不一致，已停止操作。")
-            return _one_visible(page.locator(self._EDITOR)) is not None
-
-        self._wait(page, ready)
-        return candidate
-
-    def open_conversation(self, page: Any, identity: str) -> None:
-        self._check_interrupted()
-        if _profile_identity(page.url) != identity:
-            raise BrowserError("打开会话前的联系人主页身份不一致，已停止发送。")
-
-        def ready() -> bool:
-            header = _one_visible(page.locator(self._HEADER))
-            editor = _one_visible(page.locator(self._EDITOR))
-            if header is None:
-                return False
-            observed = header.evaluate(self._HEADER_ID)
-            if isinstance(observed, str) and observed and observed != identity:
-                raise BrowserError("当前聊天对象与目标联系人不一致，已停止打开会话。")
-            return editor is not None and observed == identity
-
-        if ready():
+        want = {"type": 1, "id": identity} if kind == "direct" else {"type": 2, "id": group_conversation_id(identity)}
+        if self._header_identity(page) == identity and _one_visible(page.locator(self._EDITOR)) is not None:
             return
-        # The actual profile's scoped 私信 button opens its own conversation.
-        buttons = page.locator("[data-e2e='user-detail']").get_by_role("button", name="私信", exact=True)
-        button = _one_visible(buttons)
-        # The real SSR button was visible before its React click handler existed.
-        # Observe hydration; never invoke the handler or guess a fixed sleep.
-        if button is not None and self._wait(page, lambda: button.evaluate(self._BUTTON_READY), required=False):
-            self._check_interrupted()
-            button.click(timeout=1500)
-            if self._wait(page, ready, required=False):
-                return
 
-        # A live profile sometimes showed an enabled private-message button but
-        # its first click did not select a chat. Opening the verified list is a
-        # bounded, non-submitting fallback, never a reason to loosen identity.
-        if _one_visible(page.locator(self._DIALOG)) is None:
-            entry = _one_visible(page.locator("[data-e2e='im-entry']"))
-            if entry is None:
-                raise UnsupportedPage("该主页没有可用的私信入口，已停止发送。")
-            self._check_interrupted()
-            entry.click(timeout=1500)
+        def visit(result: dict[str, Any]) -> bool:
+            if result["marked"] > 1:
+                raise UnsupportedPage("会话列表出现重复的会话身份，已停止操作。")
+            return result["marked"] == 1
 
-        def find_contact() -> Any:
-            items = page.locator("[data-e2e='conversation-item']")
-            if items.count() > 200:
-                raise UnsupportedPage("会话列表超出可安全核对的范围。")
-            matches = []
-            for index in range(items.count()):
-                self._check_interrupted()
-                item = items.nth(index)
-                if item.is_visible() and item.evaluate(self._LIST_ID) == identity:
-                    matches.append(item)
-            if len(matches) > 1:
-                raise UnsupportedPage("会话列表出现重复的联系人身份，已停止发送。")
-            return matches[0] if matches else None
-
-        item = self._wait(page, find_contact)
-        if item.evaluate(self._LIST_ID) != identity:
-            raise UnsupportedPage("联系人列表发生变化，已停止发送。")
+        if not self._walk_list(page, want, visit):
+            raise TargetMissing("抖音会话列表里找不到这个会话，可能已被删除或隐藏，请重新同步会话。")
+        item = page.locator("[data-df-conv]")
+        if item.count() != 1:
+            raise UnsupportedPage("会话列表发生变化，已停止操作。")
         self._check_interrupted()
-        item.click(timeout=1500)
-        self._wait(page, ready)
+        item.click(timeout=3000)
+
+        def ready() -> bool:
+            return self._header_identity(page) == identity and _one_visible(page.locator(self._EDITOR)) is not None
+
+        if not self._wait(page, ready, seconds=20, required=False):
+            observed = self._header_identity(page)
+            if observed and observed != identity:
+                raise BrowserError("打开的会话与目标不一致，已停止操作。")
+            raise UnsupportedPage("会话没有打开，已停止操作。")
+
+    def _header_identity(self, page: Any) -> str:
+        try:
+            return self.conversation_identity(page)
+        except UnsupportedPage:
+            return ""
 
     def conversation_identity(self, page: Any) -> str:
         header = _one_visible(page.locator(self._HEADER))
@@ -462,7 +444,7 @@ class DouyinDOMAdapter:
         existing = self._editor_text(editor)
         expected = message.replace("\r\n", "\n").strip("\n")
         if existing:
-            raise BrowserError("会话中已有未发送的草稿，请先在抖音处理草稿，避免覆盖。")
+            raise DraftPresent("会话中已有未发送的草稿，请先在抖音处理草稿，避免覆盖。")
         editor.fill(message, timeout=1500)
         actual = self._editor_text(editor)
         if actual != expected:
@@ -550,7 +532,7 @@ class DouyinDOMAdapter:
         editor = _one_visible(page.locator(self._EDITOR))
         if editor is None or self._editor_text(editor) != self._prepared_message:
             raise BrowserError("发送前消息内容发生变化，已停止发送。")
-        button = _one_visible(page.locator("[data-e2e='im-dialog'] [data-e2e='msg-input'] .e2e-send-msg-btn"))
+        button = _one_visible(page.locator(self._SEND_BUTTON))
         if button is None or button.get_attribute("aria-disabled", timeout=1000) == "true":
             raise BrowserError("当前会话没有可用的发送按钮。")
         self._check_interrupted()
@@ -624,12 +606,26 @@ class DouyinDOMAdapter:
         return {rows};
     }"""
 
+    def share_entry_ready(self, page: Any) -> bool:
+        return _one_visible(page.locator(self._SHARE_ENTRY)) is not None
+
     def open_share_panel(self, page: Any) -> None:
         entry = _one_visible(page.locator(self._SHARE_ENTRY))
         if entry is None:
             raise UnsupportedPage("视频页没有可用的分享入口，已停止分享。")
         self._check_interrupted()
         entry.hover(timeout=3000)
+
+    def close_share_panel(self, page: Any) -> None:
+        page.mouse.move(5, 5)
+
+    def share_search_empty(self, page: Any) -> bool:
+        return bool(page.evaluate("""() => {
+            const box = document.querySelector('[data-df-share-search]');
+            let panel = box;
+            for (let i = 0; i < 8 && panel; i++) panel = panel.parentElement;
+            return !!panel && /没有搜索到/.test(panel.innerText || '');
+        }"""))
 
     def share_targets(self, page: Any) -> list[dict[str, str]] | None:
         result = page.evaluate(self._SHARE_ROWS)
@@ -645,9 +641,14 @@ class DouyinDOMAdapter:
         if box is None:
             raise UnsupportedPage("分享面板没有搜索框，已停止分享。")
         self._check_interrupted()
+        box.click(timeout=1500)
         box.fill("", timeout=1500)
-        # The panel's search ignores programmatic fill; it reacts to typed keys.
-        box.press_sequentially(keyword, delay=60, timeout=5000)
+        # The panel's search ignores programmatic fill; it reacts to typed keys,
+        # and only queries the server after Enter (observed 2026-11-20).
+        box.press_sequentially(keyword, delay=90, timeout=15000)
+        page.wait_for_timeout(800)
+        self._check_interrupted()
+        box.press("Enter", timeout=1500)
 
     def trigger_share(self, page: Any, index: int) -> None:
         if page is not self._snapshot_page:
@@ -723,6 +724,7 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
         self.page: Any = None
         self._contact_navigation = False
         self._blocked_navigation = False
+        self._chat_account: dict[str, str] | None = None
 
     def __enter__(self) -> "DouyinBrowser":
         self.start()
@@ -816,130 +818,142 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             self._pause(min(0.25, deadline - time.monotonic()))
 
     def verify_session(self) -> dict[str, str]:
-        self._goto(DOUYIN_URL)
-        def observe_account() -> dict[str, str] | None:
-            self._check_login_gate()
-            account = self.adapter.read_account(self._require_page())
-            self._check_login_gate()
-            return account
-
-        account = self._poll(
-            observe_account,
-            max(20, self.timeouts.home_ready_seconds),
-            retry_unsupported=True,
-        )
-        self._check_login_gate()
-        if not account:
-            raise LoginRequired("登录已失效或尚未完成，请从网页重新登录。")
-        account = _validated_identity(account, "账号")
-        self._check_account(account)
-        return account
+        """Open the web chat, check the signed-in account and wait for the conversation list."""
+        return self.open_chat(force=True)
 
     def _check_account(self, account: dict[str, str]) -> None:
         if self.expected_account_id and account["identity"] != self.expected_account_id:
             raise LoginRequired("当前浏览器账号与已绑定账号不一致，请重新登录正确账号。")
 
-    def resolve_contact(self, profile_url: str) -> dict[str, str]:
-        url = validate_contact_url(profile_url)
-        self._contact_navigation = True
-        self._blocked_navigation = False
+    def _on_chat_page(self) -> bool:
         try:
-            self._goto(url)
-            self._check_login_gate()
-            self._check_navigation()
-            expected = _profile_identity(self._require_page().url)
-            if not expected:
-                raise BrowserError("链接没有打开有效的抖音用户主页，请复制联系人主页链接。")
-            observed = self._poll(
-                lambda: self.adapter.read_contact(self._require_page()),
-                max(20, self.timeouts.contact_search_seconds),
-                retry_unsupported=True,
-            )
-            contact = _validated_identity(observed, "联系人")
-            if contact["identity"] != expected:
-                raise BrowserError("联系人主页身份与页面内容不一致，已停止操作。")
-            contact["profile_url"] = _canonical_profile(expected)
-            return contact
-        finally:
-            self._contact_navigation = False
+            parts = urlsplit(self._require_page().url)
+        except ValueError:
+            return False
+        return parts.hostname in _PROFILE_HOSTS and parts.path.rstrip("/") == "/chat"
 
-    def list_conversations(self, kind: str = "group") -> list[dict[str, str]]:
-        if kind not in {"direct", "group"}:
-            raise BrowserError("请选择有效的联系人类型。")
-        account = self.verify_session()
-        self._contact_navigation = True
-        self._blocked_navigation = False
-        try:
-            values = self.adapter.list_conversations(self._require_page(), kind=kind)
-            self._check_login_gate()
-            self._check_navigation()
-            if not isinstance(values, list) or len(values) > 200:
-                raise UnsupportedPage("会话列表结构无法核对，请稍后重试。")
-            result = [_validated_conversation(item, kind) for item in values]
-            if kind == "direct":
-                result = [item for item in result if item["identity"] != account["identity"]]
-            if len({item["identity"] for item in result}) != len(result):
-                raise UnsupportedPage("页面出现重复的会话身份，已停止绑定。")
-            return result
-        finally:
-            self._contact_navigation = False
+    def open_chat(self, force: bool = False) -> dict[str, str]:
+        page = self._require_page()
+        if not force and self._chat_account and self._on_chat_page():
+            return self._chat_account
+        self._chat_account = None
+        last: BaseException | None = None
+        for attempt in range(PRE_SUBMIT_ATTEMPTS):
+            self._contact_navigation = True
+            self._blocked_navigation = False
+            try:
+                self._goto(CHAT_URL, timeout=45_000)
+                self._check_login_gate()
+                self._check_navigation()
 
-    def resolve_conversation(self, identity: str, kind: str = "group") -> dict[str, str]:
-        _validate_target_identity(kind, identity)
-        account = self.verify_session()
-        if kind == "direct" and identity in {account["identity"], "self", "me"}:
-            raise BrowserError("不能将当前账号自己作为私聊联系人。")
-        self._contact_navigation = True
-        self._blocked_navigation = False
-        try:
-            return self._resolve_listed_conversation(identity, kind)
-        finally:
-            self._contact_navigation = False
+                def observe_account() -> dict[str, str] | None:
+                    self._check_login_gate()
+                    return self.adapter.session_account(page)
 
-    def _resolve_group(self, identity: str) -> dict[str, str]:
-        return self._resolve_listed_conversation(identity, "group")
+                account = self._poll(observe_account, 30, retry_unsupported=True)
+                if not account:
+                    raise UnsupportedPage("抖音页面没有显示登录账号信息。")
+                account = _validated_identity(account, "账号")
+                self._check_account(account)
+                if not self._poll(lambda: self.adapter.chat_ready(page), 60, retry_unsupported=True):
+                    raise UnsupportedPage("抖音私信列表 60 秒内没有加载出来。")
+                self._check_navigation()
+                self._chat_account = account
+                return account
+            except (BrowserInterrupted, LoginRequired):
+                raise
+            except Exception as exc:
+                last = exc
+                logging.info("Chat page not ready (attempt %s): %s", attempt + 1, exc)
+                if attempt + 1 < PRE_SUBMIT_ATTEMPTS:
+                    self._step_start("retry", f"私信页面未就绪，第 {attempt + 2} 次尝试")
+        if isinstance(last, BrowserError):
+            raise last
+        raise BrowserError(f"无法打开抖音私信页面：{last}")
 
-    def _resolve_listed_conversation(self, identity: str, kind: str) -> dict[str, str]:
-        self._check_interrupted()
-        result = _validated_conversation(self.adapter.resolve_conversation(self._require_page(), identity, kind=kind), kind)
+    def sync_conversations(self) -> dict[str, Any]:
+        self._step_start("open_chat", "打开抖音私信")
+        account = self.open_chat()
+        self._step_done("open_chat", "打开抖音私信")
+        self._step_start("sync", "读取全部会话")
+        rows = self.adapter.scan_conversations(self._require_page())
         self._check_login_gate()
         self._check_navigation()
-        if result["identity"] != identity:
-            raise BrowserError("打开的会话与所选联系人身份不一致，已停止操作。")
-        self._check_conversation(identity)
-        return result
+        if not isinstance(rows, list):
+            raise UnsupportedPage("会话列表结构无法核对，请稍后重试。")
+        result, seen = [], set()
+        for row in rows:
+            if not isinstance(row, dict) or row.get("kind") not in {"direct", "group"}:
+                raise UnsupportedPage("会话列表结构无法核对，请稍后重试。")
+            _validate_target_identity(row["kind"], row.get("identity", ""))
+            if row["identity"] in seen or row["identity"] == account["identity"]:
+                continue
+            seen.add(row["identity"])
+            result.append({"kind": row["kind"], "identity": row["identity"], "name": str(row.get("name") or ""),
+                           "spark": row.get("spark"), "time": str(row.get("time") or "")})
+        self._step_done("sync", f"共 {len(result)} 个会话")
+        return {"account": account, "conversations": result}
+
+    def _discard_draft(self) -> None:
+        if hasattr(self.adapter, "discard_prepared"):
+            try:
+                self.adapter.discard_prepared(self._require_page())
+            except Exception:
+                logging.warning("Could not clear this attempt's draft; please inspect the conversation.")
+
+    def _prepare_target(self, contact: str, kind: str, identity: str, message: str | None = None) -> Any:
+        """Open the conversation in /chat, snapshot it and optionally type the message.
+
+        Nothing is submitted here, so transient page failures are retried with a reload.
+        """
+        page = self._require_page()
+        last: BaseException | None = None
+        for attempt in range(PRE_SUBMIT_ATTEMPTS):
+            try:
+                if attempt:
+                    self._step_start("retry", f"{contact}：第 {attempt + 1} 次尝试")
+                self.open_chat(force=attempt > 0)
+                self.adapter.select_conversation(page, kind, identity)
+                self._check_login_gate()
+                self._check_navigation()
+                self._check_conversation(identity)
+                before = self.adapter.message_snapshot(page)
+                if not isinstance(before, (set, frozenset)) or not all(isinstance(item, str) and item for item in before):
+                    raise UnsupportedPage("当前会话没有可比较的消息标识，已停止发送。")
+                if message is not None:
+                    self.adapter.prepare_message(page, message)
+                    self._check_navigation()
+                    self._check_conversation(identity)
+                return before
+            except (BrowserInterrupted, LoginRequired, DraftPresent, TargetMissing, SendUncertain):
+                raise
+            except Exception as exc:
+                last = exc
+                logging.info("Preparing %s failed (attempt %s): %s", kind, attempt + 1, exc)
+                self._discard_draft()
+        if isinstance(last, BrowserError):
+            raise last
+        raise BrowserError(f"尚未触发发送：{last}")
 
     def send_message(
         self,
         contact: str,
         message: str,
-        screenshot_prefix: str,
-        profile_url: str = "",
-        identity: str = "",
-        before_send: Callable[[], None] | None = None,
+        *,
+        identity: str,
         kind: str = "direct",
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, str]:
         submitted = False
         try:
             _validate_target_identity(kind, identity)
             if not message.strip():
                 raise BrowserError("发送内容不能为空。")
-            self._step_start("verify_account", contact)
-            self.verify_session()
-            self._step_done("verify_account", contact)
             self._step_start("open_conversation", contact)
             page = self._require_page()
-            self._open_target(kind, identity, profile_url)
+            before = self._prepare_target(contact, kind, identity, message)
             self._step_done("open_conversation", contact)
-            self._step_start("input_message", contact)
-            before = self.adapter.message_snapshot(page)
-            if not isinstance(before, (set, frozenset)) or not all(isinstance(item, str) and item for item in before):
-                raise UnsupportedPage("当前会话没有可比较的消息标识，已停止发送。")
-            self.adapter.prepare_message(page, message)
-            self._check_navigation()
-            self._check_conversation(identity)
-            self._step_done("input_message", contact)
-            self._step_start("press_enter", contact)
+            self._step_start("send", contact)
             self._check_interrupted()
             # The callback can fail after committing the durable transition.
             # Treat that boundary conservatively even if trigger_send is not run.
@@ -947,19 +961,18 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             if before_send is not None:
                 before_send()
             # Once the durable ledger has been marked, any exception is uncertain.
-            # In particular, cancellation cannot convert this back into retryable.
             self._check_interrupted()
             self.adapter.trigger_send(page)
-            self._step_done("press_enter", contact)
-            self._step_start("confirm_message", contact)
+            self._step_done("send", contact)
+            self._step_start("confirm", contact)
             receipt = self._poll(
                 lambda: self._read_receipt(before, message, identity),
-                max(15, self.timeouts.after_send_seconds),
+                max(20, self.timeouts.after_send_seconds),
                 retry_unsupported=True,
             )
             if not receipt:
                 raise SendUncertain("发送动作已触发，但平台结果尚未确认，请核实会话后处理，系统不会自动重发。")
-            self._step_done("confirm_message", contact)
+            self._step_done("confirm", contact)
             return receipt
         except BaseException as exc:
             if submitted:
@@ -970,134 +983,140 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
                 raise
             raise BrowserError(f"尚未触发发送：{exc}") from exc
         finally:
-            self._contact_navigation = False
-            if not submitted and hasattr(self.adapter, "discard_prepared"):
-                try:
-                    self.adapter.discard_prepared(self._require_page())
-                except Exception:
-                    logging.warning("Could not clear this attempt's draft; please inspect the conversation.")
+            if not submitted:
+                self._discard_draft()
 
-    def _open_target(self, kind: str, identity: str, profile_url: str) -> None:
-        page = self._require_page()
-        if kind == "group":
-            if profile_url:
-                raise BrowserError("群聊不能使用个人主页链接，已停止发送。")
-            self._contact_navigation = True
-            self._blocked_navigation = False
-            self._resolve_group(identity)
-        else:
-            # The profile's 私信 button occasionally hydrates too late; nothing has
-            # been submitted yet, so reloading the verified profile once is safe.
-            for attempt in range(2):
-                resolved = self.resolve_contact(profile_url)
-                if resolved["identity"] != identity:
-                    raise BrowserError("联系人主页与已保存身份不一致，已停止发送。")
-                self._contact_navigation = True
-                self._check_interrupted()
-                try:
-                    self.adapter.open_conversation(page, identity)
-                    break
-                except UnsupportedPage:
-                    if attempt:
-                        raise
-                    logging.info("Private-message entry not ready; reloading the profile once")
-        self._check_login_gate()
-        self._check_navigation()
-        self._check_conversation(identity)
-
-    def _open_video(self, link: str) -> str:
-        link = parse_video_link(link)
+    def resolve_video(self, video_url: str) -> tuple[str, str]:
+        """Return (canonical link, item id). Short links are followed once."""
+        link = parse_video_link(video_url)
         if urlsplit(link).hostname == "v.douyin.com":
-            # Short share links redirect off the profile hosts before landing.
+            # Short share links redirect through other hosts before landing.
             self._contact_navigation = False
-            self._goto(link)
-            self._pause(2)
-            link = parse_video_link(self._require_page().url, resolved=True)
-        item_id = link.rstrip("/").rsplit("/", 1)[1]
-        self._contact_navigation = True
-        self._blocked_navigation = False
-        self._goto(link)
-        self._check_login_gate()
-        self._check_navigation()
-        if item_id not in urlsplit(self._require_page().url).path:
-            raise BrowserError("视频页面跳转到了其他内容，已停止分享。")
-        return item_id
+            self._goto(link, timeout=45_000)
 
-    def _find_share_target(self, contact: str, identity: str, kind: str) -> dict[str, str] | None:
-        page = self._require_page()
-        rows = self.adapter.share_targets(page)
-        if rows is None:
-            return None
+            def landed() -> str | None:
+                try:
+                    return parse_video_link(self._require_page().url, resolved=True)
+                except BrowserError:
+                    return None
+
+            resolved = self._poll(landed, 20)
+            if not resolved:
+                raise BrowserError("分享短链没有打开抖音视频，请换一个视频链接。")
+            link = resolved
+        self._chat_account = None
+        return link, link.rstrip("/").rsplit("/", 1)[1]
+
+    @staticmethod
+    def _match_share(rows: list[dict[str, Any]], kind: str, identity: str) -> dict[str, Any] | None:
         if kind == "group":
             wanted = group_conversation_id(identity)
             found = [r for r in rows if r.get("type") == "2" and r.get("conversation_id") == wanted]
         else:
             found = [r for r in rows if r.get("type") == "1" and r.get("sec_uid") == identity]
-        if len(found) > 1:
-            raise UnsupportedPage("分享列表出现重复的联系人身份，已停止分享。")
-        return found[0] if found else {}
+        # Search results are listed above the recent list, so one identity can appear
+        # twice. Identical identities are the same recipient; any of them is correct.
+        return found[0] if found else None
+
+    def _prepare_share(self, contact: str, link: str, item_id: str, kind: str, identity: str) -> int:
+        page = self._require_page()
+        last: BaseException | None = None
+        for attempt in range(PRE_SUBMIT_ATTEMPTS):
+            try:
+                if attempt:
+                    self._step_start("retry", f"{contact}：第 {attempt + 1} 次打开视频")
+                self._chat_account = None
+                self._contact_navigation = True
+                self._blocked_navigation = False
+                self._goto(link, timeout=45_000)
+                self._check_login_gate()
+                self._check_navigation()
+                if item_id not in urlsplit(page.url).path:
+                    raise BrowserError("视频页面跳转到了其他内容，已停止分享。")
+                if not self._poll(lambda: self.adapter.share_entry_ready(page), 40, retry_unsupported=True):
+                    raise UnsupportedPage("视频页没有出现分享按钮。")
+                self._pause(1.5)
+                rows = None
+                for _ in range(3):
+                    self.adapter.open_share_panel(page)
+                    panel = self._poll(lambda: (lambda r: {"rows": r} if r is not None else None)(self.adapter.share_targets(page)), 8)
+                    if panel:
+                        rows = panel["rows"]
+                        break
+                    self.adapter.close_share_panel(page)
+                    self._pause(1)
+                if rows is None:
+                    raise UnsupportedPage("没有打开视频的分享面板。")
+                target = self._match_share(rows, kind, identity)
+                if target is None and contact.strip():
+                    self.adapter.search_share_target(page, contact.strip())
+                    target = self._poll(lambda: self._match_share(self.adapter.share_targets(page) or [], kind, identity), 12)
+                    if target is None:
+                        if self.adapter.share_search_empty(page):
+                            raise TargetMissing(f"分享面板搜不到「{contact}」。抖音只能把视频分享给互相关注的朋友或群聊。")
+                        raise TargetMissing(f"分享面板里找不到「{contact}」，已停止分享。")
+                if target is None:
+                    raise TargetMissing("分享面板里找不到这个会话，已停止分享。")
+                return int(target["index"])
+            except (BrowserInterrupted, LoginRequired, TargetMissing):
+                raise
+            except Exception as exc:
+                last = exc
+                logging.info("Preparing share failed (attempt %s): %s", attempt + 1, exc)
+        if isinstance(last, BrowserError):
+            raise last
+        raise BrowserError(f"尚未触发分享：{last}")
 
     def share_video(
         self,
         contact: str,
-        video_url: str,
-        screenshot_prefix: str,
-        profile_url: str = "",
-        identity: str = "",
-        before_send: Callable[[], None] | None = None,
+        link: str,
+        item_id: str,
+        *,
+        identity: str,
         kind: str = "direct",
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, str]:
         """Share a Douyin video card through the platform's own 分享给朋友 panel."""
         submitted = False
         try:
             _validate_target_identity(kind, identity)
-            self._step_start("verify_account", contact)
-            self.verify_session()
-            self._step_done("verify_account", contact)
-            self._step_start("open_conversation", contact)
             page = self._require_page()
-            self._open_target(kind, identity, profile_url)
-            before = self.adapter.message_snapshot(page)
-            if not isinstance(before, (set, frozenset)) or not all(isinstance(item, str) and item for item in before):
-                raise UnsupportedPage("当前会话没有可比较的消息标识，已停止分享。")
+            self._step_start("open_conversation", contact)
+            before = self._prepare_target(contact, kind, identity)
             self._step_done("open_conversation", contact)
             self._step_start("open_video", contact)
-            item_id = self._open_video(video_url)
-            self._pause(3)
-            target = None
-            for _ in range(2):
-                self.adapter.open_share_panel(page)
-                if self._poll(lambda: self.adapter.share_targets(page) is not None, 8):
-                    target = self._find_share_target(contact, identity, kind)
-                    if target is not None:
-                        break
-            if target is None:
-                raise UnsupportedPage("没有打开视频的分享面板，已停止分享。")
-            if not target and contact.strip():
-                self.adapter.search_share_target(page, contact.strip())
-                target = self._poll(lambda: self._find_share_target(contact, identity, kind) or None, 10)
-            if not target:
-                raise UnsupportedPage("分享面板里找不到该联系人。请先和对方有最近的聊天，或确认联系人名称与抖音昵称一致。")
+            index = self._prepare_share(contact, link, item_id, kind, identity)
             self._step_done("open_video", contact)
-            self._step_start("share_video", contact)
+            self._step_start("send", contact)
             self._check_interrupted()
             submitted = True
             if before_send is not None:
                 before_send()
             self._check_interrupted()
-            self.adapter.trigger_share(page, target["index"])
-            self._pause(3)
-            self._step_done("share_video", contact)
-            self._step_start("confirm_message", contact)
-            self._open_target(kind, identity, profile_url)
-            receipt = self._poll(
-                lambda: self._read_share_receipt(before, item_id, identity),
-                max(15, self.timeouts.after_send_seconds),
-                retry_unsupported=True,
-            )
+            self.adapter.trigger_share(page, index)
+            self._pause(2.5)
+            self._step_done("send", contact)
+            self._step_start("confirm", contact)
+            receipt = None
+            for attempt in range(PRE_SUBMIT_ATTEMPTS):
+                try:
+                    self.open_chat(force=True)
+                    self.adapter.select_conversation(page, kind, identity)
+                    receipt = self._poll(
+                        lambda: self._read_share_receipt(before, item_id, identity),
+                        max(20, self.timeouts.after_send_seconds),
+                        retry_unsupported=True,
+                    )
+                    break
+                except (BrowserInterrupted, LoginRequired, SendUncertain):
+                    raise
+                except Exception:
+                    if attempt + 1 >= PRE_SUBMIT_ATTEMPTS:
+                        raise
             if not receipt:
                 raise SendUncertain("分享动作已触发，但会话中尚未确认这条视频，请核实后处理，系统不会自动重发。")
-            self._step_done("confirm_message", contact)
+            self._step_done("confirm", contact)
             return receipt
         except BaseException as exc:
             if submitted:
@@ -1155,9 +1174,9 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
         if self._blocked_navigation or not _allowed_navigation_url(self._require_page().url):
             raise BrowserError("页面跳转到了不受支持的地址，已停止操作。")
 
-    def _goto(self, url: str) -> None:
+    def _goto(self, url: str, timeout: int = 15_000) -> None:
         self._check_interrupted()
-        self._require_page().goto(url, wait_until="domcontentloaded", timeout=15_000)
+        self._require_page().goto(url, wait_until="domcontentloaded", timeout=timeout)
         self._check_interrupted()
 
     def _check_login_gate(self) -> None:
@@ -1317,34 +1336,6 @@ def _validate_target_identity(kind: str, identity: str) -> None:
             raise BrowserError("群聊尚未绑定可靠身份，请从会话列表重新选择群聊。") from exc
     elif kind != "direct" or not isinstance(identity, str) or not _IDENTITY.fullmatch(identity):
         raise BrowserError("联系人类型或身份无效，请在网页重新绑定。")
-
-
-def _validated_group(value: Any) -> dict[str, str]:
-    if not isinstance(value, dict) or value.get("kind") != "group" or value.get("profile_url", ""):
-        raise UnsupportedPage("页面没有提供可核对的群聊身份。")
-    identity, name = value.get("identity"), value.get("name")
-    try:
-        group_conversation_id(identity)
-    except (TypeError, ValueError) as exc:
-        raise UnsupportedPage("页面群聊标识无效，已停止操作。") from exc
-    if not isinstance(name, str) or not name.strip():
-        raise UnsupportedPage("群聊名称尚未加载，请稍后重试。")
-    return {"kind": "group", "identity": identity, "name": name.strip(), "profile_url": ""}
-
-
-def _validated_conversation(value: Any, kind: str) -> dict[str, str]:
-    if kind == "group":
-        return _validated_group(value)
-    if kind != "direct" or not isinstance(value, dict) or value.get("kind") != "direct":
-        raise UnsupportedPage("页面没有提供可核对的私聊身份。")
-    identity, name = value.get("identity"), value.get("name")
-    if (
-        not isinstance(identity, str) or not _IDENTITY.fullmatch(identity) or identity in {"self", "me"}
-        or not isinstance(name, str) or not name.strip()
-        or value.get("profile_url") != _canonical_profile(identity)
-    ):
-        raise UnsupportedPage("私聊联系人身份或主页信息不完整，已停止绑定。")
-    return {"kind": "direct", "identity": identity, "name": name.strip(), "profile_url": _canonical_profile(identity)}
 
 
 def _one_visible(locator: Any) -> Any | None:

@@ -1,13 +1,10 @@
-from dataclasses import replace
-from unittest.mock import patch
-
 import pytest
 
 from douyinfire.browser import BrowserError, BrowserInterrupted, LoginRequired, SendUncertain
 from douyinfire.config import AppConfig, ContactConfig, UserConfig, ScheduleConfig
 from douyinfire.ledger import Ledger
 from douyinfire.identities import group_identity
-from douyinfire.tasks import run_user, _day, bind_contact, list_conversations
+from douyinfire.tasks import run_user, sync_conversations, load_conversations
 
 
 @pytest.fixture
@@ -23,12 +20,17 @@ class FakeBrowser:
     sends = []
     attempts = []
     targets = []
+    conversations = []
     def __init__(self, **kwargs):
         self.expected = kwargs['expected_account_id']
     def __enter__(self): return self
     def __exit__(self, *args): pass
     def verify_session(self): return {'identity': self.expected, 'name': 'main'}
-    def send_message(self, contact, message, prefix, *, before_send, **kwargs):
+    def resolve_video(self, url): return (url, '7709696442335644943')
+    def sync_conversations(self):
+        return {'account': {'identity': self.expected, 'name': 'main'}, 'conversations': list(self.conversations)}
+    def send_message(self, contact, message, *, identity, kind='direct', before_send=None):
+        kwargs = {'identity': identity, 'kind': kind}
         self.attempts.append(contact)
         self.targets.append(kwargs)
         if self.mode == 'uncertain_before': raise SendUncertain('submission may have occurred before callback')
@@ -42,7 +44,8 @@ class FakeBrowser:
         if self.mode == 'cancel_after': raise BrowserInterrupted('stopped after enter')
         if self.mode == 'missing_evidence': return None
         return {'status': 'confirmed', 'identity': kwargs['identity'], 'message_id': 'new-message'}
-    def share_video(self, contact, video_url, prefix, *, before_send, **kwargs):
+    def share_video(self, contact, video_url, item_id, *, identity, kind='direct', before_send=None):
+        kwargs = {'identity': identity, 'kind': kind}
         self.attempts.append(contact)
         self.targets.append(kwargs)
         before_send()
@@ -56,6 +59,7 @@ def fake_browser(monkeypatch):
     FakeBrowser.attempts = []
     FakeBrowser.targets = []
     FakeBrowser.mode = 'success'
+    FakeBrowser.conversations = []
     monkeypatch.setattr('douyinfire.tasks.DouyinBrowser', FakeBrowser)
 
 
@@ -248,7 +252,7 @@ def test_bound_group_uses_group_route_without_profile_and_preserves_dedup(config
     config.users[0].contacts = [contact]
     first = run_user(config, config.users[0])
     assert first.results[0].status == 'confirmed'
-    assert FakeBrowser.targets == [{'profile_url': '', 'identity': contact.identity, 'kind': 'group'}]
+    assert FakeBrowser.targets == [{'identity': contact.identity, 'kind': 'group'}]
     contact.name = '群改名'
     contact.id = 'renamed-local-id'
     contact.message = '改后的消息'
@@ -261,7 +265,7 @@ def test_unbound_group_returns_group_instructions_without_sending(config):
     config.users[0].contacts = [ContactConfig('合成群聊', kind='group')]
     result = run_user(config, config.users[0])
     assert result.results[0].status == 'failed'
-    assert '群聊列表' in result.results[0].reason
+    assert '同步' in result.results[0].reason
     assert not FakeBrowser.sends and not Ledger(config.data_dir).history()
 
 
@@ -273,134 +277,11 @@ def test_group_uncertain_prevents_remaining_contacts_and_later_retry(config, mon
     monkeypatch.setattr('douyinfire.tasks._day', lambda c: '2099-02-01')
     FakeBrowser.mode = 'success'
     again = run_user(config, config.users[0])
-    assert [r.status for r in again.results] == ['uncertain', 'cancelled']
-    assert FakeBrowser.sends == ['群测试']
+    # The pending group is skipped (never resent); the other conversation still gets its message.
+    assert [r.status for r in again.results] == ['uncertain', 'confirmed']
+    assert again.results[0].skipped
+    assert FakeBrowser.sends == ['群测试', 'custom']
 
-
-def test_group_discovery_is_read_only_and_returns_stable_candidates(config, monkeypatch):
-    contact = group_contact()
-    candidate = {'kind': 'group', 'identity': contact.identity, 'name': contact.name, 'profile_url': ''}
-    monkeypatch.setattr(FakeBrowser, 'list_conversations', lambda self, *, kind: [candidate], raising=False)
-    result = list_conversations(config, config.users[0])
-    assert result == {'kind': 'group', 'conversations': [candidate]}
-    assert not FakeBrowser.sends and not Ledger(config.data_dir).history()
-
-
-def test_group_bind_reopens_selected_identity_and_never_sends(config, monkeypatch):
-    contact = group_contact()
-    selected = contact.identity
-    contact.identity = ''
-    opened = []
-    def resolve(self, identity, *, kind):
-        opened.append((identity, kind))
-        return {'kind': 'group', 'identity': identity, 'name': '已核实群名', 'profile_url': ''}
-    monkeypatch.setattr(FakeBrowser, 'resolve_conversation', resolve, raising=False)
-    result = bind_contact(config, config.users[0], contact, identity=selected)
-    assert opened == [(selected, 'group')]
-    assert result['identity'] == selected and result['name'] == '已核实群名'
-    assert contact.identity == ''  # Saving a verified binding belongs to manager.
-    assert not FakeBrowser.sends
-
-
-@pytest.mark.parametrize('changed', ['identity', 'kind', 'profile_url'])
-def test_group_bind_rejects_mismatched_resolved_target(config, monkeypatch, changed):
-    contact = group_contact()
-    observed = {'kind': 'group', 'identity': contact.identity, 'name': contact.name, 'profile_url': ''}
-    observed[changed] = {'identity': group_identity('another-group'), 'kind': 'direct', 'profile_url': 'https://www.douyin.com/user/friend123'}[changed]
-    monkeypatch.setattr(FakeBrowser, 'resolve_conversation', lambda *args, **kwargs: observed, raising=False)
-    with pytest.raises(BrowserError, match='群身份不一致'):
-        bind_contact(config, config.users[0], contact)
-    assert not FakeBrowser.sends
-
-
-def test_group_bind_requires_a_selection_not_just_a_name(config):
-    with pytest.raises(BrowserError, match='选择'):
-        bind_contact(config, config.users[0], ContactConfig('合成群聊', kind='group'))
-    assert not FakeBrowser.sends
-
-
-def direct_candidate(identity='friend123', name='合成私聊'):
-    return {'kind': 'direct', 'identity': identity, 'name': name,
-            'profile_url': f'https://www.douyin.com/user/{identity}'}
-
-
-def test_direct_discovery_preserves_distinct_same_name_targets_without_sending(config, monkeypatch):
-    candidates = [direct_candidate(), direct_candidate('other123')]
-    read_kinds = []
-    def read(self, *, kind):
-        read_kinds.append(kind)
-        return candidates
-    monkeypatch.setattr(FakeBrowser, 'list_conversations', read, raising=False)
-    assert list_conversations(config, config.users[0], kind='direct') == {'kind': 'direct', 'conversations': candidates}
-    assert read_kinds == ['direct'] and not FakeBrowser.sends
-    assert Ledger(config.data_dir).history() == []
-
-
-@pytest.mark.parametrize('change', [
-    {'identity': 'self123', 'profile_url': 'https://www.douyin.com/user/self123'},
-    {'identity': group_identity('9000000000000000001')},
-    {'kind': 'group'},
-    {'profile_url': 'https://www.douyin.com/user/other123'},
-    {'profile_url': ''},
-    {'name': ''},
-])
-def test_direct_discovery_rejects_invalid_identity_or_profile(config, monkeypatch, change):
-    candidate = {**direct_candidate(), **change}
-    monkeypatch.setattr(FakeBrowser, 'list_conversations', lambda self, *, kind: [candidate], raising=False)
-    with pytest.raises(BrowserError):
-        list_conversations(config, config.users[0], kind='direct')
-    assert not FakeBrowser.sends
-
-
-def test_direct_discovery_rejects_duplicate_identity(config, monkeypatch):
-    monkeypatch.setattr(FakeBrowser, 'list_conversations', lambda self, *, kind: [direct_candidate(), direct_candidate(name='另一个名称')], raising=False)
-    with pytest.raises(BrowserError, match='重复身份'):
-        list_conversations(config, config.users[0], kind='direct')
-
-
-def test_direct_list_selection_reopens_selected_identity_without_old_profile(config, monkeypatch):
-    user = config.users[0]
-    contact = user.contacts[0]
-    selected = direct_candidate('newfriend123')
-    opened = []
-    def resolve(self, identity, *, kind):
-        opened.append((identity, kind))
-        return selected
-    monkeypatch.setattr(FakeBrowser, 'resolve_conversation', resolve, raising=False)
-    result = bind_contact(config, user, contact, identity=selected['identity'])
-    assert result == selected and opened == [(selected['identity'], 'direct')]
-    assert contact.identity == 'friend123'  # Manager saves only a verified result.
-    assert not FakeBrowser.sends and Ledger(config.data_dir).history() == []
-
-
-@pytest.mark.parametrize('change', [
-    {'identity': 'other123', 'profile_url': 'https://www.douyin.com/user/other123'},
-    {'kind': 'group'},
-    {'profile_url': 'https://www.douyin.com/user/other123'},
-])
-def test_direct_list_binding_rejects_changed_target_or_mismatched_profile(config, monkeypatch, change):
-    monkeypatch.setattr(FakeBrowser, 'resolve_conversation', lambda *args, **kwargs: {**direct_candidate(), **change}, raising=False)
-    with pytest.raises(BrowserError):
-        bind_contact(config, config.users[0], config.users[0].contacts[0], identity='friend123')
-    assert not FakeBrowser.sends
-
-
-def test_direct_list_binding_rejects_self_before_opening(config):
-    with pytest.raises(BrowserError, match='自己'):
-        bind_contact(config, config.users[0], config.users[0].contacts[0], identity='self123')
-    assert not FakeBrowser.sends
-
-
-def test_manual_profile_binding_remains_supported(config, monkeypatch):
-    candidate = direct_candidate()
-    requested = []
-    def resolve(self, profile_url):
-        requested.append(profile_url)
-        return {key: value for key, value in candidate.items() if key != 'kind'}
-    monkeypatch.setattr(FakeBrowser, 'resolve_contact', resolve, raising=False)
-    result = bind_contact(config, config.users[0], config.users[0].contacts[0])
-    assert result == candidate and requested == [candidate['profile_url']]
-    assert not FakeBrowser.sends
 
 def test_manual_video_run_shares_only_the_video(config):
     url = 'https://www.douyin.com/video/7709696442335644943'
@@ -409,3 +290,75 @@ def test_manual_video_run_shares_only_the_video(config):
     assert FakeBrowser.sends == [('video', url)]
     row = Ledger(config.data_dir).history()[0]
     assert row['status'] == 'confirmed' and row['message'] == f'[分享视频] {url}'
+
+
+def test_sync_caches_conversations_without_self_and_never_sends(config):
+    group = group_identity('9000000000000000001')
+    FakeBrowser.conversations = [
+        {'kind': 'direct', 'identity': 'friend123', 'name': '朋友', 'spark': 12, 'time': '昨天'},
+        {'kind': 'direct', 'identity': 'self123', 'name': '我', 'spark': None, 'time': ''},
+        {'kind': 'group', 'identity': group, 'name': '群', 'spark': None, 'time': ''},
+    ]
+    summary = sync_conversations(config, config.users[0])
+    assert summary['count'] == 2 and summary['identity'] == 'self123'
+    cached = load_conversations(config, config.users[0].id)
+    assert [row['identity'] for row in cached['conversations']] == ['friend123', group]
+    assert cached['conversations'][0]['spark'] == 12 and cached['synced_at']
+    assert not FakeBrowser.sends and Ledger(config.data_dir).history() == []
+
+
+def test_sync_with_another_signed_in_account_is_rejected(config, monkeypatch):
+    monkeypatch.setattr(FakeBrowser, 'sync_conversations',
+                        lambda self: {'account': {'identity': 'other', 'name': 'x'}, 'conversations': []})
+    with pytest.raises(LoginRequired):
+        sync_conversations(config, config.users[0])
+    assert load_conversations(config, config.users[0].id)['conversations'] == []
+
+
+def test_corrupt_or_invalid_cache_rows_are_ignored(config):
+    path = config.data_dir / 'conversations' / f'{config.users[0].id}.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('not json', encoding='utf-8')
+    assert load_conversations(config, config.users[0].id) == {'synced_at': '', 'conversations': []}
+    path.write_text('{"synced_at": "t", "conversations": [{"kind": "group", "identity": "friend123"},'
+                    ' {"kind": "direct", "identity": "ok123", "spark": "7"}]}', encoding='utf-8')
+    rows = load_conversations(config, config.users[0].id)['conversations']
+    assert rows == [{'kind': 'direct', 'identity': 'ok123', 'name': '', 'spark': None, 'time': ''}]
+
+
+def test_each_contact_result_is_reported_live(config, monkeypatch):
+    config.users[0].contacts.append(ContactConfig('second', 'https://www.douyin.com/user/second123', identity='second123'))
+    monkeypatch.setattr('douyinfire.tasks._sleep_interruptible', lambda *args: True)
+    seen = []
+    run_user(config, config.users[0], on_result=seen.append)
+    assert [(row['contact'], row['status'], row['user_id']) for row in seen] == [
+        ('friend', 'confirmed', config.users[0].id), ('second', 'confirmed', config.users[0].id)]
+
+
+def test_broken_result_callback_does_not_stop_the_run(config):
+    def broken(row):
+        raise RuntimeError('ui went away')
+    result = run_user(config, config.users[0], on_result=broken)
+    assert result.success_count == 1
+
+
+def test_stop_request_between_contacts_cancels_the_rest_without_sending(config, monkeypatch):
+    config.users[0].contacts.append(ContactConfig('second', 'https://www.douyin.com/user/second123', identity='second123'))
+    monkeypatch.setattr('douyinfire.tasks._sleep_interruptible', lambda *args: False)
+    result = run_user(config, config.users[0])
+    assert [r.status for r in result.results] == ['confirmed', 'cancelled']
+    assert FakeBrowser.sends == ['custom']
+
+
+def test_default_message_is_used_when_contact_has_none(config):
+    config.users[0].contacts[0].message = ''
+    config.users[0].message = '默认的话'
+    run_user(config, config.users[0])
+    assert FakeBrowser.sends == ['默认的话']
+
+
+def test_no_enabled_conversation_reports_a_clear_failure(config):
+    config.users[0].contacts[0].enabled = False
+    result = run_user(config, config.users[0])
+    assert result.failure_count == 1 and '开启' in result.results[0].reason
+    assert not FakeBrowser.sends
