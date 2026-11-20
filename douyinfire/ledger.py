@@ -26,8 +26,7 @@ class Ledger:
                     message TEXT NOT NULL, date TEXT NOT NULL, status TEXT NOT NULL,
                     reason TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '{}',
                     manual_only INTEGER NOT NULL DEFAULT 0,
-                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                    UNIQUE(user_id, recipient, date)
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     id INTEGER PRIMARY KEY, attempt_id TEXT, status TEXT, detail TEXT, at TEXT
@@ -43,7 +42,34 @@ class Ledger:
             columns = {r['name'] for r in db.execute('PRAGMA table_info(attempts)')}
             if 'manual_only' not in columns:
                 db.execute('ALTER TABLE attempts ADD COLUMN manual_only INTEGER NOT NULL DEFAULT 0')
+            self._drop_daily_unique(db)
+            db.execute('CREATE INDEX IF NOT EXISTS attempts_recipient_day ON attempts(user_id, recipient, date)')
         self.path.chmod(0o600)
+
+    @staticmethod
+    def _drop_daily_unique(db) -> None:
+        """Older databases allowed one attempt per recipient and day; manual runs may now repeat."""
+        db.execute('BEGIN IMMEDIATE')
+        try:
+            sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone()[0]
+            if 'UNIQUE' not in sql.upper():
+                db.commit()
+                return
+            columns = 'id,user_id,user_name,contact_id,recipient,contact,message,date,status,reason,evidence,manual_only,created_at,updated_at'
+            db.execute('''CREATE TABLE attempts_new (
+                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, user_name TEXT NOT NULL,
+                    contact_id TEXT NOT NULL, recipient TEXT NOT NULL, contact TEXT NOT NULL,
+                    message TEXT NOT NULL, date TEXT NOT NULL, status TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '{}',
+                    manual_only INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL)''')
+            db.execute(f'INSERT INTO attempts_new({columns}) SELECT {columns} FROM attempts')
+            db.execute('DROP TABLE attempts')
+            db.execute('ALTER TABLE attempts_new RENAME TO attempts')
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
 
     @contextmanager
     def _db(self):
@@ -77,10 +103,15 @@ class Ledger:
                 return dict(manual), False
             if source != 'scheduled':
                 db.execute('UPDATE attempts SET manual_only=0 WHERE user_id=? AND recipient=?', (user.id, contact.identity))
-            row = db.execute('SELECT * FROM attempts WHERE user_id=? AND recipient=? AND date=?', (user.id, contact.identity, day)).fetchone()
-            if row and row['status'] == 'confirmed':
+            today = db.execute('SELECT * FROM attempts WHERE user_id=? AND recipient=? AND date=? ORDER BY created_at DESC',
+                               (user.id, contact.identity, day)).fetchall()
+            confirmed = next((r for r in today if r['status'] == 'confirmed'), None)
+            # Scheduled runs never repeat a confirmed recipient on the same day.
+            # An explicit manual run always sends again as a new attempt.
+            if confirmed and source == 'scheduled':
                 db.commit()
-                return dict(row), False
+                return dict(confirmed), False
+            row = next((r for r in today if r['status'] in ('failed', 'cancelled')), None)
             now = _now()
             if row:
                 attempt_id = row['id']

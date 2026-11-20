@@ -1051,3 +1051,65 @@ def test_browser_direct_candidate_cannot_supply_an_unrelated_profile_url(browser
     browser.adapter.list_conversations = Mock(return_value=[dict(direct_record(), profile_url="https://example.com/")])
     with pytest.raises(UnsupportedPage, match="主页"):
         browser.list_conversations(kind="direct")
+
+from douyinfire.browser import parse_video_link
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("https://www.douyin.com/video/7709696442335644943", "https://www.douyin.com/video/7709696442335644943"),
+    ("https://www.douyin.com/note/7709696442335644943?previous_page=app", "https://www.douyin.com/note/7709696442335644943"),
+    ("https://www.douyin.com/jingxuan?modal_id=7709696442335644943", "https://www.douyin.com/video/7709696442335644943"),
+    ("7.92 复制打开抖音，看看【某人的作品】好看 https://v.douyin.com/iAbC12_x/ e@B.gO 10/21", "https://v.douyin.com/iAbC12_x/"),
+])
+def test_parse_video_link_accepts_douyin_videos(value, expected):
+    assert parse_video_link(value) == expected
+
+
+@pytest.mark.parametrize("value", [
+    "", "not a link", "http://www.douyin.com/video/7709696442335644943",
+    "https://evil.example/video/7709696442335644943",
+    "https://www.douyin.com.evil.example/video/7709696442335644943",
+    "https://www.douyin.com/user/abc", "https://v.douyin.com/a/b/",
+    "https://www.iesdouyin.com/share/video/7709696442335644943/",
+])
+def test_parse_video_link_rejects_other_links(value):
+    with pytest.raises(BrowserError):
+        parse_video_link(value)
+
+
+def test_resolved_short_link_may_land_on_iesdouyin():
+    assert parse_video_link("https://www.iesdouyin.com/share/video/7709696442335644943/?region=CN", resolved=True) == \
+        "https://www.douyin.com/video/7709696442335644943"
+
+
+def _share_adapter(rows):
+    adapter = DouyinDOMAdapter.__new__(DouyinDOMAdapter)
+    page = object()
+    adapter._snapshot_page, adapter._snapshot_identity = page, "peer"
+    adapter._snapshot_account, adapter._snapshot_ids, adapter._snapshot_clients = "me", {"1"}, {"c1"}
+    adapter._triggered_at = 1_000_000.0
+    adapter.conversation_identity = lambda p: "peer"
+    adapter._rendered_account = lambda p: {"identity": "me"}
+    adapter._messages = lambda p: rows
+    return adapter, page
+
+
+def _row(**kw):
+    base = dict(server_id="2", client_id="c2", server_status=0, from_me=True, sender="me",
+                conversation_id="x", conversation_type=1, created_at=1_000_500, text=None, item_id="77")
+    base.update(kw)
+    return base
+
+
+def test_confirm_share_matches_only_the_new_card(monkeypatch):
+    monkeypatch.setattr("douyinfire.browser.time.time", lambda: 1_001.0)
+    adapter, page = _share_adapter([_row(server_id="1", client_id="c1"), _row()])
+    receipt = adapter.confirm_share(page, {"1"}, "77", "peer")
+    assert receipt["message_id"] == "2" and "itemId=77" in receipt["evidence"]
+    adapter, page = _share_adapter([_row(item_id=None, text="看 77")])
+    assert adapter.confirm_share(page, {"1"}, "77", "peer") is None
+    adapter, page = _share_adapter([_row(sender="other")])
+    assert adapter.confirm_share(page, {"1"}, "77", "peer") is None
+    adapter, page = _share_adapter([_row(), _row(server_id="3", client_id="c3")])
+    with pytest.raises(UnsupportedPage):
+        adapter.confirm_share(page, {"1"}, "77", "peer")

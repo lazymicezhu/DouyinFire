@@ -42,6 +42,12 @@ class FakeBrowser:
         if self.mode == 'cancel_after': raise BrowserInterrupted('stopped after enter')
         if self.mode == 'missing_evidence': return None
         return {'status': 'confirmed', 'identity': kwargs['identity'], 'message_id': 'new-message'}
+    def share_video(self, contact, video_url, prefix, *, before_send, **kwargs):
+        self.attempts.append(contact)
+        self.targets.append(kwargs)
+        before_send()
+        self.sends.append(('video', video_url))
+        return {'status': 'confirmed', 'identity': kwargs['identity'], 'message_id': 'shared-video'}
 
 
 @pytest.fixture(autouse=True)
@@ -74,13 +80,21 @@ def test_failures_respect_dispatch_boundary(config, mode, status, sends):
     assert len(FakeBrowser.sends) == sends
 
 
-def test_confirmed_today_is_not_resent_after_edit_or_restart(config):
+def test_confirmed_today_is_not_resent_by_schedule_after_edit_or_restart(config):
     run_user(config, config.users[0])
     config.users[0].contacts[0].message = 'changed'
-    result = run_user(config, config.users[0])
+    result = run_user(config, config.users[0], source='scheduled')
     assert result.results[0].skipped
     assert result.success_count == 0
     assert FakeBrowser.sends == ['custom']
+
+
+def test_manual_run_sends_again_after_same_day_confirmation(config):
+    run_user(config, config.users[0])
+    result = run_user(config, config.users[0])
+    assert result.success_count == 1 and not result.results[0].skipped
+    assert FakeBrowser.sends == ['custom', 'custom']
+    assert [r['status'] for r in Ledger(config.data_dir).history()] == ['confirmed', 'confirmed']
 
 
 def test_uncertain_blocks_retry_even_on_a_later_day(config, monkeypatch):
@@ -193,7 +207,7 @@ def test_confirmation_commit_then_exception_preserves_confirmed_result(config, m
     stored = Ledger(config.data_dir).attempt(result.results[0].attempt_id)
     assert stored['status'] == 'confirmed'
 
-    duplicate = run_user(config, config.users[0])
+    duplicate = run_user(config, config.users[0], source='scheduled')
     assert duplicate.results[0].status == 'confirmed' and duplicate.results[0].skipped
     assert FakeBrowser.sends == ['custom']
 
@@ -238,7 +252,7 @@ def test_bound_group_uses_group_route_without_profile_and_preserves_dedup(config
     contact.name = '群改名'
     contact.id = 'renamed-local-id'
     contact.message = '改后的消息'
-    second = run_user(config, config.users[0])
+    second = run_user(config, config.users[0], source='scheduled')
     assert second.results[0].skipped
     assert FakeBrowser.sends == ['群测试']
 
@@ -387,3 +401,11 @@ def test_manual_profile_binding_remains_supported(config, monkeypatch):
     result = bind_contact(config, config.users[0], config.users[0].contacts[0])
     assert result == candidate and requested == [candidate['profile_url']]
     assert not FakeBrowser.sends
+
+def test_manual_video_run_shares_only_the_video(config):
+    url = 'https://www.douyin.com/video/7709696442335644943'
+    result = run_user(config, config.users[0], video_url=url)
+    assert result.success_count == 1
+    assert FakeBrowser.sends == [('video', url)]
+    row = Ledger(config.data_dir).history()[0]
+    assert row['status'] == 'confirmed' and row['message'] == f'[分享视频] {url}'

@@ -48,8 +48,9 @@ def worker_main(config, kind, user_id, contact_ids, payload, cancel, output):
                 if not user.contacts:
                     raise ValueError('没有可运行的联系人。')
             source = payload.get('_source', 'manual')
-            result = (run_user(config, user, progress=progress, should_stop=cancel.is_set, source=source)
-                      if user else run_all(config, progress=progress, should_stop=cancel.is_set, source=source))
+            video_url = payload.get('video_url', '') if kind == 'run' and source != 'scheduled' else ''
+            result = (run_user(config, user, progress=progress, should_stop=cancel.is_set, source=source, video_url=video_url)
+                      if user else run_all(config, progress=progress, should_stop=cancel.is_set, source=source, video_url=video_url))
         elif kind == 'login':
             result = login_user(config, user, progress=progress, should_stop=cancel.is_set)
         elif kind == 'check':
@@ -164,6 +165,19 @@ class TaskManager:
                 elif contact.kind == 'group' or 'identity' in payload:
                     from .identities import validate_contact_identity
                     validate_contact_identity(contact.kind, payload.get('identity', ''), allow_empty=False)
+            if 'video_url' in payload:
+                if kind != 'run' or payload.get('_source') == 'scheduled':
+                    raise ValueError('只有“立即执行”可以分享视频。')
+                if not isinstance(payload['video_url'], str):
+                    raise ValueError('视频链接格式不正确。')
+                if payload['video_url'].strip():
+                    from .browser import BrowserError, parse_video_link
+                    try:
+                        payload = {**payload, 'video_url': parse_video_link(payload['video_url'])}
+                    except BrowserError as exc:
+                        raise ValueError(str(exc)) from None
+                else:
+                    payload = {k: v for k, v in payload.items() if k != 'video_url'}
             if kind == 'run' and not user and not config.enabled_users:
                 raise ValueError('请先添加并启用账号。')
             cancel = self._ctx.Event()

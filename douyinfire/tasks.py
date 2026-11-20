@@ -205,7 +205,7 @@ def bind_contact(config, user, contact: ContactConfig, *, identity='', progress=
             return {**result, 'kind': 'direct'}
 
 
-def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=None, source='manual') -> RunResult:
+def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=None, source='manual', video_url='') -> RunResult:
     ensure_runtime_dirs(config)
     setup_logging(config)
     run_id = uuid4().hex
@@ -214,14 +214,14 @@ def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=N
     for user in config.enabled_users:
         if should_stop and should_stop():
             break
-        results.append(run_user(config, user, run_id, progress, reset_progress, should_stop, source=source))
+        results.append(run_user(config, user, run_id, progress, reset_progress, should_stop, source=source, video_url=video_url))
     result = RunResult(run_id, started, _now(), results)
     _write_run_record(config, result)
     return result
 
 
 def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
-             progress=None, reset_progress=None, should_stop=None, source='manual') -> UserRunResult:
+             progress=None, reset_progress=None, should_stop=None, source='manual', video_url='') -> UserRunResult:
     ensure_runtime_dirs(config)
     setup_logging(config)
     run_id = run_id or uuid4().hex
@@ -247,7 +247,7 @@ def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
                     if should_stop and should_stop():
                         results.extend(_result(c, 'cancelled', '已停止，未发送') for c in contacts[index:])
                         break
-                    result = _send_contact(browser, config, user, contact, run_id, ledger, source=source)
+                    result = _send_contact(browser, config, user, contact, run_id, ledger, source=source, video_url=video_url)
                     results.append(result)
                     if result.status == 'uncertain':
                         results.extend(_result(c, 'cancelled', '已有发送结果待核实，本次停止后续任务') for c in contacts[index + 1:])
@@ -274,7 +274,7 @@ def _result(contact, status, reason='', *, skipped=False, attempt_id=''):
                          contact.profile_url, status, contact.id, attempt_id)
 
 
-def _send_contact(browser, config, user, contact, run_id, ledger, source='manual'):
+def _send_contact(browser, config, user, contact, run_id, ledger, source='manual', video_url=''):
     if not contact.identity or (contact.kind == 'direct' and not contact.profile_url):
         reason = '请先从群聊列表选择并核实绑定此群。' if contact.kind == 'group' else '请先从私聊列表选择并核实绑定此联系人。'
         return _result(contact, 'failed', reason)
@@ -286,7 +286,8 @@ def _send_contact(browser, config, user, contact, run_id, ledger, source='manual
         return _result(contact, 'failed', str(exc))
     if contact.kind == 'direct' and contact.identity == user.identity:
         return _result(contact, 'failed', '联系人不能是当前账号自己。')
-    message = contact.message or user.message
+    # A manual run with a video link shares only that video card, no text.
+    message = f'[分享视频] {video_url}' if video_url else (contact.message or user.message)
     if not message.strip():
         return _result(contact, 'failed', '消息内容不能为空。')
     attempt, owned = ledger.claim(user, contact, _day(config), message, source=source)
@@ -307,10 +308,15 @@ def _send_contact(browser, config, user, contact, run_id, ledger, source='manual
         dispatched = True
 
     try:
-        evidence = browser.send_message(contact.name, message, attempt_id,
-                                        profile_url=contact.profile_url, identity=contact.identity,
-                                        kind=contact.kind,
-                                        before_send=before_send)
+        if video_url:
+            evidence = browser.share_video(contact.name, video_url, attempt_id,
+                                           profile_url=contact.profile_url, identity=contact.identity,
+                                           kind=contact.kind, before_send=before_send)
+        else:
+            evidence = browser.send_message(contact.name, message, attempt_id,
+                                            profile_url=contact.profile_url, identity=contact.identity,
+                                            kind=contact.kind,
+                                            before_send=before_send)
         if not dispatched or not isinstance(evidence, dict) or evidence.get('status') != 'confirmed':
             raise BrowserError('浏览器没有提供可核实的发送成功证据。')
         ledger.transition(attempt_id, 'confirmed', evidence=evidence)

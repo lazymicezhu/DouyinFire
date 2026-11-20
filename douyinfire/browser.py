@@ -8,7 +8,7 @@ import time
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Callable, Protocol
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit, urlunsplit
 
 from .config import BrowserConfig, TimeoutsConfig
 from .identities import group_conversation_id, group_identity
@@ -129,7 +129,9 @@ class DouyinDOMAdapter:
     }"""
     _MESSAGES = """elements => elements.map(e => {
         const key = Object.keys(e).find(k => k.startsWith('__reactProps'));
-        const m = e[key]?.children?.[1]?.props?.children?.[0]?.props?.children?.[1]?.props?.message;
+        // Douyin removed one wrapper level (observed 2026-11-20); keep the older path as a fallback.
+        const inner = e[key]?.children?.[1]?.props?.children?.[0]?.props;
+        const m = inner?.message ?? inner?.children?.[1]?.props?.message;
         if (!m) return null;
         const contents = e.querySelectorAll('[data-e2e="msg-item-content"]');
         return {
@@ -141,7 +143,15 @@ class DouyinDOMAdapter:
             conversation_id: typeof m.conversationId === 'string' ? m.conversationId : null,
             conversation_type: typeof m.conversationType === 'number' ? m.conversationType : null,
             created_at: m.createdAt instanceof Date ? m.createdAt.getTime() : null,
-            text: contents.length === 1 ? contents[0].innerText : null
+            text: contents.length === 1 ? contents[0].innerText : null,
+            // Shared video/post cards carry the item id at the top level of parsedContent.
+            // Text replies keep it nested under related_share_video and must not match.
+            item_id: (() => {
+                const v = m.parsedContent && typeof m.parsedContent === 'object' ? m.parsedContent.itemId : null;
+                if (typeof v === 'string' && /^[0-9]{6,32}$/.test(v)) return v;
+                if (typeof v === 'number' && Number.isSafeInteger(v)) return String(v);
+                return null;
+            })()
         };
     })"""
 
@@ -581,6 +591,102 @@ class DouyinDOMAdapter:
                 "evidence": "new serverId/clientId; own sender; exact rendered text; current createdAt; serverStatus=0"}
 
 
+    # Observed 2026-11-20 on a video detail page: hovering the share entry opens
+    # a "分享给朋友" panel; each friend row's React props carry `user` with
+    # type "1" (sec_uid) or type "2" (group conversationShortId) and its own 分享 button.
+    _SHARE_ENTRY = "[data-e2e='video-share-icon-container']"
+    _SHARE_ROWS = r"""() => {
+        const visible = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+        const title = [...document.querySelectorAll('div,span')].find(e => visible(e) && e.children.length === 0 && e.textContent.trim() === '分享给朋友');
+        if (!title) return null;
+        let panel = title.parentElement;
+        while (panel && !panel.querySelector('input')) panel = panel.parentElement;
+        if (!panel) return null;
+        document.querySelectorAll('[data-df-share],[data-df-share-search]').forEach(e => { e.removeAttribute('data-df-share'); e.removeAttribute('data-df-share-search'); });
+        panel.querySelector('input').setAttribute('data-df-share-search', '1');
+        const asId = v => typeof v === 'string' ? v : (typeof v === 'number' && Number.isSafeInteger(v) ? String(v) : '');
+        const buttons = [...panel.querySelectorAll('div,span,button')].filter(e => visible(e) && e.children.length === 0 && e.textContent.trim() === '分享');
+        const rows = buttons.map((button, index) => {
+            let user = null;
+            for (let el = button, up = 0; el && el !== panel && !user && up < 8; el = el.parentElement, up++) {
+                const fk = Object.keys(el).find(k => k.startsWith('__reactFiber'));
+                for (let f = fk && el[fk], d = 0; f && d < 12 && !user; f = f.return, d++) {
+                    const u = f.memoizedProps && f.memoizedProps.user;
+                    if (u && typeof u === 'object' && ['1', '2'].includes(String(u.type))) user = u;
+                }
+            }
+            if (!user) return {index, type: ''};
+            button.setAttribute('data-df-share', String(index));
+            return {index, type: String(user.type), sec_uid: asId(user.sec_uid),
+                    conversation_id: asId(user.conversationShortId),
+                    nickname: typeof user.nickname === 'string' ? user.nickname : ''};
+        });
+        return {rows};
+    }"""
+
+    def open_share_panel(self, page: Any) -> None:
+        entry = _one_visible(page.locator(self._SHARE_ENTRY))
+        if entry is None:
+            raise UnsupportedPage("视频页没有可用的分享入口，已停止分享。")
+        self._check_interrupted()
+        entry.hover(timeout=3000)
+
+    def share_targets(self, page: Any) -> list[dict[str, str]] | None:
+        result = page.evaluate(self._SHARE_ROWS)
+        if result is None:
+            return None
+        rows = result.get("rows") if isinstance(result, dict) else None
+        if not isinstance(rows, list) or len(rows) > 200 or not all(isinstance(r, dict) for r in rows):
+            raise UnsupportedPage("分享面板结构已变化，已停止分享。")
+        return rows
+
+    def search_share_target(self, page: Any, keyword: str) -> None:
+        box = _one_visible(page.locator("[data-df-share-search]"))
+        if box is None:
+            raise UnsupportedPage("分享面板没有搜索框，已停止分享。")
+        self._check_interrupted()
+        box.fill("", timeout=1500)
+        # The panel's search ignores programmatic fill; it reacts to typed keys.
+        box.press_sequentially(keyword, delay=60, timeout=5000)
+
+    def trigger_share(self, page: Any, index: int) -> None:
+        if page is not self._snapshot_page:
+            raise BrowserError("分享准备状态已失效，已停止分享。")
+        button = _one_visible(page.locator(f"[data-df-share='{int(index)}']"))
+        if button is None:
+            raise BrowserError("分享按钮已变化，已停止分享。")
+        self._check_interrupted()
+        self._triggered_at = time.time() * 1000
+        button.click(timeout=1500)
+
+    def confirm_share(self, page: Any, before: Any, item_id: str, identity: str) -> dict[str, str] | None:
+        if page is not self._snapshot_page or identity != self._snapshot_identity or before != self._snapshot_ids or self._triggered_at is None:
+            raise UnsupportedPage("本次分享缺少可靠的基准记录，结果待核实。")
+        if self.conversation_identity(page) != identity:
+            raise UnsupportedPage("会话身份发生变化，结果待核实。")
+        account = self._rendered_account(page)
+        if not account or account["identity"] != self._snapshot_account:
+            raise LoginRequired("分享后无法重新核对本人身份，结果待核实。")
+        group_id = group_conversation_id(identity) if identity.startswith("group:") else None
+        matches = [
+            row for row in self._messages(page)
+            if re.fullmatch(r"[1-9][0-9]*", row["server_id"])
+            and row["server_id"] not in before
+            and row["client_id"] not in self._snapshot_clients
+            and row["server_status"] == 0
+            and row["from_me"] is True and row["sender"] == account["identity"]
+            and (group_id is None or (row.get("conversation_id") == group_id and type(row.get("conversation_type")) is int and row["conversation_type"] == 2))
+            and int(self._triggered_at // 1000) * 1000 <= row["created_at"] <= time.time() * 1000 + 1000
+            and row.get("item_id") == item_id
+        ]
+        if len(matches) > 1:
+            raise UnsupportedPage("出现多个符合条件的分享回执，结果待核实。")
+        if not matches:
+            return None
+        return {"status": "confirmed", "identity": identity, "message_id": matches[0]["server_id"],
+                "evidence": f"new serverId/clientId; own sender; shared itemId={item_id}; current createdAt; serverStatus=0"}
+
+
 class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
     def __init__(
         self,
@@ -823,22 +929,7 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             self._step_done("verify_account", contact)
             self._step_start("open_conversation", contact)
             page = self._require_page()
-            if kind == "group":
-                if profile_url:
-                    raise BrowserError("群聊不能使用个人主页链接，已停止发送。")
-                self._contact_navigation = True
-                self._blocked_navigation = False
-                self._resolve_group(identity)
-            else:
-                resolved = self.resolve_contact(profile_url)
-                if resolved["identity"] != identity:
-                    raise BrowserError("联系人主页与已保存身份不一致，已停止发送。")
-                self._contact_navigation = True
-                self._check_interrupted()
-                self.adapter.open_conversation(page, identity)
-            self._check_login_gate()
-            self._check_navigation()
-            self._check_conversation(identity)
+            self._open_target(kind, identity, profile_url)
             self._step_done("open_conversation", contact)
             self._step_start("input_message", contact)
             before = self.adapter.message_snapshot(page)
@@ -885,6 +976,157 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
                     self.adapter.discard_prepared(self._require_page())
                 except Exception:
                     logging.warning("Could not clear this attempt's draft; please inspect the conversation.")
+
+    def _open_target(self, kind: str, identity: str, profile_url: str) -> None:
+        page = self._require_page()
+        if kind == "group":
+            if profile_url:
+                raise BrowserError("群聊不能使用个人主页链接，已停止发送。")
+            self._contact_navigation = True
+            self._blocked_navigation = False
+            self._resolve_group(identity)
+        else:
+            # The profile's 私信 button occasionally hydrates too late; nothing has
+            # been submitted yet, so reloading the verified profile once is safe.
+            for attempt in range(2):
+                resolved = self.resolve_contact(profile_url)
+                if resolved["identity"] != identity:
+                    raise BrowserError("联系人主页与已保存身份不一致，已停止发送。")
+                self._contact_navigation = True
+                self._check_interrupted()
+                try:
+                    self.adapter.open_conversation(page, identity)
+                    break
+                except UnsupportedPage:
+                    if attempt:
+                        raise
+                    logging.info("Private-message entry not ready; reloading the profile once")
+        self._check_login_gate()
+        self._check_navigation()
+        self._check_conversation(identity)
+
+    def _open_video(self, link: str) -> str:
+        link = parse_video_link(link)
+        if urlsplit(link).hostname == "v.douyin.com":
+            # Short share links redirect off the profile hosts before landing.
+            self._contact_navigation = False
+            self._goto(link)
+            self._pause(2)
+            link = parse_video_link(self._require_page().url, resolved=True)
+        item_id = link.rstrip("/").rsplit("/", 1)[1]
+        self._contact_navigation = True
+        self._blocked_navigation = False
+        self._goto(link)
+        self._check_login_gate()
+        self._check_navigation()
+        if item_id not in urlsplit(self._require_page().url).path:
+            raise BrowserError("视频页面跳转到了其他内容，已停止分享。")
+        return item_id
+
+    def _find_share_target(self, contact: str, identity: str, kind: str) -> dict[str, str] | None:
+        page = self._require_page()
+        rows = self.adapter.share_targets(page)
+        if rows is None:
+            return None
+        if kind == "group":
+            wanted = group_conversation_id(identity)
+            found = [r for r in rows if r.get("type") == "2" and r.get("conversation_id") == wanted]
+        else:
+            found = [r for r in rows if r.get("type") == "1" and r.get("sec_uid") == identity]
+        if len(found) > 1:
+            raise UnsupportedPage("分享列表出现重复的联系人身份，已停止分享。")
+        return found[0] if found else {}
+
+    def share_video(
+        self,
+        contact: str,
+        video_url: str,
+        screenshot_prefix: str,
+        profile_url: str = "",
+        identity: str = "",
+        before_send: Callable[[], None] | None = None,
+        kind: str = "direct",
+    ) -> dict[str, str]:
+        """Share a Douyin video card through the platform's own 分享给朋友 panel."""
+        submitted = False
+        try:
+            _validate_target_identity(kind, identity)
+            self._step_start("verify_account", contact)
+            self.verify_session()
+            self._step_done("verify_account", contact)
+            self._step_start("open_conversation", contact)
+            page = self._require_page()
+            self._open_target(kind, identity, profile_url)
+            before = self.adapter.message_snapshot(page)
+            if not isinstance(before, (set, frozenset)) or not all(isinstance(item, str) and item for item in before):
+                raise UnsupportedPage("当前会话没有可比较的消息标识，已停止分享。")
+            self._step_done("open_conversation", contact)
+            self._step_start("open_video", contact)
+            item_id = self._open_video(video_url)
+            self._pause(3)
+            target = None
+            for _ in range(2):
+                self.adapter.open_share_panel(page)
+                if self._poll(lambda: self.adapter.share_targets(page) is not None, 8):
+                    target = self._find_share_target(contact, identity, kind)
+                    if target is not None:
+                        break
+            if target is None:
+                raise UnsupportedPage("没有打开视频的分享面板，已停止分享。")
+            if not target and contact.strip():
+                self.adapter.search_share_target(page, contact.strip())
+                target = self._poll(lambda: self._find_share_target(contact, identity, kind) or None, 10)
+            if not target:
+                raise UnsupportedPage("分享面板里找不到该联系人。请先和对方有最近的聊天，或确认联系人名称与抖音昵称一致。")
+            self._step_done("open_video", contact)
+            self._step_start("share_video", contact)
+            self._check_interrupted()
+            submitted = True
+            if before_send is not None:
+                before_send()
+            self._check_interrupted()
+            self.adapter.trigger_share(page, target["index"])
+            self._pause(3)
+            self._step_done("share_video", contact)
+            self._step_start("confirm_message", contact)
+            self._open_target(kind, identity, profile_url)
+            receipt = self._poll(
+                lambda: self._read_share_receipt(before, item_id, identity),
+                max(15, self.timeouts.after_send_seconds),
+                retry_unsupported=True,
+            )
+            if not receipt:
+                raise SendUncertain("分享动作已触发，但会话中尚未确认这条视频，请核实后处理，系统不会自动重发。")
+            self._step_done("confirm_message", contact)
+            return receipt
+        except BaseException as exc:
+            if submitted:
+                if isinstance(exc, SendUncertain):
+                    raise
+                raise SendUncertain("分享动作可能已发生，结果待核实；系统不会自动重发。") from exc
+            if isinstance(exc, (BrowserError, KeyboardInterrupt, SystemExit)):
+                raise
+            raise BrowserError(f"尚未触发分享：{exc}") from exc
+        finally:
+            self._contact_navigation = False
+
+    def _read_share_receipt(self, before: Any, item_id: str, identity: str) -> dict[str, str] | None:
+        self._check_login_gate()
+        self._check_navigation()
+        self._check_conversation(identity)
+        receipt = self.adapter.confirm_share(self._require_page(), before, item_id, identity)
+        if receipt is None:
+            return None
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("status") != "confirmed"
+            or receipt.get("identity") != identity
+            or not receipt.get("message_id")
+            or receipt.get("message_id") in before
+            or not receipt.get("evidence")
+        ):
+            raise SendUncertain("页面没有提供完整的分享确认，结果待核实。")
+        return dict(receipt)
 
     def _read_receipt(self, before: Any, message: str, identity: str) -> dict[str, str] | None:
         self._check_login_gate()
@@ -1000,6 +1242,39 @@ def validate_contact_url(value: str) -> str:
     if not re.fullmatch(r"/[A-Za-z0-9_-]+/?", parts.path):
         raise BrowserError("抖音分享链接格式无效。")
     return urlunsplit(("https", "v.douyin.com", parts.path, "", ""))
+
+
+_VIDEO_PATH = re.compile(r"/(?:share/)?(video|note)/([0-9]{6,32})/?")
+
+
+def parse_video_link(value: str, resolved: bool = False) -> str:
+    """Return a canonical www.douyin.com video/note URL, or a v.douyin.com short link to resolve.
+
+    Accepts pasted share text: the first https URL in it is used.
+    """
+    if not isinstance(value, str) or not value.strip() or len(value) > 4096:
+        raise BrowserError("请粘贴抖音视频链接。")
+    found = re.search(r"https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", value)
+    if not found:
+        raise BrowserError("请粘贴抖音视频链接（www.douyin.com/video/… 或 v.douyin.com 分享链接）。")
+    url = found.group(0)
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise BrowserError("抖音视频链接格式无效。") from None
+    host = parts.hostname or ""
+    douyin = host in _PROFILE_HOSTS or (resolved and (host.endswith(".douyin.com") or host.endswith(".iesdouyin.com") or host == "iesdouyin.com"))
+    if douyin and parts.username is None and parts.password is None and parts.port in (None, 443):
+        match = _VIDEO_PATH.fullmatch(parts.path)
+        if match:
+            return f"https://www.douyin.com/{match.group(1)}/{match.group(2)}"
+        modal = parse_qs(parts.query).get("modal_id", [""])[0]
+        if re.fullmatch(r"[0-9]{6,32}", modal):
+            return f"https://www.douyin.com/video/{modal}"
+        raise BrowserError("链接里没有找到抖音视频编号，请复制视频的分享链接。")
+    if not resolved and _allowed_navigation_url(url) and host == "v.douyin.com" and re.fullmatch(r"/[A-Za-z0-9_-]+/?", parts.path):
+        return urlunsplit(("https", "v.douyin.com", parts.path, "", ""))
+    raise BrowserError("仅支持抖音视频链接（www.douyin.com 或 v.douyin.com）。")
 
 
 def _allowed_navigation_url(value: str) -> bool:

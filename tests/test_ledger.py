@@ -47,8 +47,39 @@ def test_confirm_requires_dispatch_and_cannot_be_reverted(tmp_path):
     ledger.transition(row['id'],'dispatching')
     ledger.transition(row['id'],'confirmed')
     with pytest.raises(ValueError): ledger.resolve(row['id'],'retry_allowed')
-    assert not ledger.claim(user,contact,'2026-10-10','changed')[1]
+    assert not ledger.claim(user,contact,'2026-10-10','changed',source='scheduled')[1]
     assert ledger.claim(user,contact,'2026-10-11','hello')[1]
+
+
+def test_manual_claim_repeats_after_same_day_confirmation(tmp_path):
+    ledger,user,contact=fixture(tmp_path)
+    first,_=ledger.claim(user,contact,'2026-10-10','hello')
+    ledger.transition(first['id'],'dispatching');ledger.transition(first['id'],'confirmed')
+    again,owned=ledger.claim(user,contact,'2026-10-10','hello')
+    assert owned and again['id']!=first['id'] and again['status']=='reserved'
+    assert ledger.attempt(first['id'])['status']=='confirmed'
+    ledger.transition(again['id'],'dispatching');ledger.transition(again['id'],'confirmed')
+    assert not ledger.claim(user,contact,'2026-10-10','hello',source='scheduled')[1]
+    assert len(ledger.history())==2
+
+
+def test_old_unique_schema_is_migrated_without_losing_rows(tmp_path):
+    import sqlite3
+    db=sqlite3.connect(tmp_path/'tasks.sqlite3')
+    db.execute('''CREATE TABLE attempts (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL, user_name TEXT NOT NULL,
+        contact_id TEXT NOT NULL, recipient TEXT NOT NULL, contact TEXT NOT NULL,
+        message TEXT NOT NULL, date TEXT NOT NULL, status TEXT NOT NULL,
+        reason TEXT NOT NULL DEFAULT '', evidence TEXT NOT NULL DEFAULT '{}',
+        manual_only INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(user_id, recipient, date))''')
+    db.execute("INSERT INTO attempts VALUES('a1','self','self','c','target','friend','hello','2026-10-10','confirmed','','{}',0,'t','t')")
+    db.commit();db.close()
+    ledger,user,contact=Ledger(tmp_path),*fixture(tmp_path)[1:]
+    assert ledger.attempt('a1')['status']=='confirmed'
+    assert ledger.claim(user,contact,'2026-10-10','hello')[1]
+    assert not ledger.claim(user,contact,'2026-10-10','hello',source='scheduled')[1]
 
 
 def test_alias_contact_ids_do_not_bypass_recipient_dedup(tmp_path):
@@ -56,7 +87,7 @@ def test_alias_contact_ids_do_not_bypass_recipient_dedup(tmp_path):
     row,_=ledger.claim(user,contact,'2026-10-10','hello')
     ledger.transition(row['id'],'dispatching');ledger.transition(row['id'],'confirmed')
     contact.id='another-id';contact.name='renamed'
-    assert not ledger.claim(user,contact,'2026-10-10','hello')[1]
+    assert not ledger.claim(user,contact,'2026-10-10','hello',source='scheduled')[1]
 
 
 def test_daily_schedule_only_claimed_once(tmp_path):
@@ -104,7 +135,7 @@ def test_group_confirmation_deduplicates_after_rename_and_local_id_change(tmp_pa
     ledger.transition(first['id'], 'confirmed')
     contact.name, contact.id = 'renamed group', 'different-local-id'
     reopened = Ledger(tmp_path)
-    repeated, owned = reopened.claim(user, contact, '2026-10-10', 'changed')
+    repeated, owned = reopened.claim(user, contact, '2026-10-10', 'changed', source='scheduled')
     assert not owned and repeated['id'] == first['id']
     assert reopened.claim(user, contact, '2026-10-11', 'next day')[1]
 
@@ -132,7 +163,7 @@ def test_direct_and_group_id_namespaces_do_not_collide_or_rewrite_old_keys(tmp_p
     group_row, owned = reopened.claim(user, group, '2026-10-10', 'group')
     assert owned and group_row['recipient'] != first['recipient']
     assert reopened.attempt(first['id']) == old_row
-    repeated, owned = reopened.claim(user, contact, '2026-10-10', 'new direct')
+    repeated, owned = reopened.claim(user, contact, '2026-10-10', 'new direct', source='scheduled')
     assert not owned and repeated['recipient'] == 'target'
 
 

@@ -467,3 +467,19 @@ def test_spawn_start_observes_complete_configuration_after_operation_lock(config
         assert state['result']['observed_message'] == 'complete new configuration'
     finally:
         manager.close()
+
+def test_video_url_is_validated_and_only_allowed_for_manual_runs(config_path):
+    context = LocalSpawnContext()
+    manager = TaskManager(config_path, schedule=False, process_context=context)
+    try:
+        for kind, payload in [
+            ('retry', {'video_url': 'https://www.douyin.com/video/7709696442335644943'}),
+            ('run', {'video_url': 'https://evil.example/video/1234567'}),
+            ('run', {'video_url': 123}),
+            ('run', {'_source': 'scheduled', 'video_url': 'https://www.douyin.com/video/7709696442335644943'}),
+        ]:
+            with pytest.raises(ValueError):
+                manager.start(kind, user_id='fake-account', payload=payload)
+        assert context.processes == []
+    finally:
+        manager.close()
