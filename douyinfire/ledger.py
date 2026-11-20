@@ -129,7 +129,8 @@ class Ledger:
     def transition(self, attempt_id: str, status: str, reason: str = '', evidence: dict | None = None) -> dict:
         allowed = {
             'reserved': {'dispatching', 'failed', 'cancelled', 'uncertain'},
-            'dispatching': {'confirmed', 'uncertain'},
+            # 'failed' only when the platform explicitly refused the message.
+            'dispatching': {'confirmed', 'uncertain', 'failed'},
             'uncertain': set(), 'confirmed': set(), 'failed': set(), 'cancelled': set(),
         }
         with self._db() as db:

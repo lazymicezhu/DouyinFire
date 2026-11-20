@@ -361,7 +361,7 @@ function renderList(vis){
   return h;}).join('');
  if(S.open){const i=box.querySelector('.editor input');if(i&&!i.dataset.f){i.dataset.f=1;}}
 }
-const STEP={open_chat:'打开私信',sync:'读取会话',open_conversation:'打开会话',open_video:'打开视频',wait_im:'等待私信就绪',send:'发送中',confirm:'确认送达',retry:'重试',contact:''};
+const STEP={open_chat:'连接私信',sync:'读取会话',open_conversation:'打开会话',open_video:'读取视频',wait_im:'等待私信就绪',send:'发送中',confirm:'确认送达',retry:'重试',contact:''};
 function renderBar(){
  const m=mgr(),u=user(),all=items(),on=all.filter(i=>i.enabled).length,sel=S.sel.size,video=S.mode==='video';
  const mine=m.user_id===S.uid||!m.user_id;

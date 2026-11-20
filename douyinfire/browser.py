@@ -59,6 +59,10 @@ class SendUncertain(BrowserError):
     """Submission may have happened; do not retry automatically."""
 
 
+class SendRejected(BrowserError):
+    """The platform explicitly refused the message; nothing was delivered."""
+
+
 class DraftPresent(BrowserError):
     """The conversation already holds a draft we must not overwrite."""
 
@@ -1069,6 +1073,64 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             link = resolved
         self._chat_account = None
         return link, link.rstrip("/").rsplit("/", 1)[1]
+
+    def video_card(self, video_url: str) -> tuple[str, str, dict[str, Any]]:
+        """Return (link, item id, share-card content) for a video.
+
+        The details come from the video page's own (signed) detail request; nothing
+        on the page is clicked.
+        """
+        from .imapi import video_card
+
+        page = self._require_page()
+        responses: list[Any] = []
+
+        def on_response(response: Any) -> None:
+            try:
+                if urlsplit(response.url).path.rstrip("/") == "/aweme/v1/web/aweme/detail" and response.status == 200:
+                    responses.append(response)
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+        try:
+            self._step_start("open_video", "读取视频信息")
+            link, item_id = self.resolve_video(video_url)
+            last: BaseException | None = None
+            for attempt in range(PRE_SUBMIT_ATTEMPTS):
+                try:
+                    if attempt or urlsplit(page.url).path.rstrip("/") != f"/video/{item_id}":
+                        responses.clear()
+                        self._contact_navigation = False
+                        self._goto(f"https://www.douyin.com/video/{item_id}", timeout=45_000)
+
+                    def detail() -> dict[str, Any] | None:
+                        for response in list(responses):
+                            try:
+                                item = response.json().get("aweme_detail")
+                            except Exception:
+                                continue
+                            if isinstance(item, dict) and str(item.get("aweme_id")) == item_id:
+                                return item
+                        return None
+
+                    item = self._poll(detail, 25)
+                    if not item:
+                        raise BrowserError("视频页面没有返回视频详情。")
+                    card = video_card(item, item_id)
+                    self._step_done("open_video", str(item.get("desc") or item_id)[:30])
+                    return link, item_id, card
+                except (BrowserInterrupted, LoginRequired):
+                    raise
+                except Exception as exc:
+                    last = exc
+                    logging.info("Reading video details failed (attempt %s): %s", attempt + 1, exc)
+            raise BrowserError(f"读取视频信息失败：{last}")
+        finally:
+            try:
+                page.remove_listener("response", on_response)
+            except Exception:
+                pass
 
     @staticmethod
     def _match_share(rows: list[dict[str, Any]], kind: str, identity: str) -> dict[str, Any] | None:

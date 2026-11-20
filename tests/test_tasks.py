@@ -1,6 +1,6 @@
 import pytest
 
-from douyinfire.browser import BrowserError, BrowserInterrupted, LoginRequired, SendUncertain
+from douyinfire.browser import BrowserError, BrowserInterrupted, LoginRequired, SendRejected, SendUncertain
 from douyinfire.config import AppConfig, ContactConfig, UserConfig, ScheduleConfig
 from douyinfire.ledger import Ledger
 from douyinfire.identities import group_identity
@@ -39,6 +39,7 @@ class FakeBrowser:
         if self.mode == 'before': raise BrowserError('not found')
         if self.mode == 'cancel_before': raise BrowserInterrupted('stopped')
         before_send()
+        if self.mode == 'rejected': raise SendRejected('platform refused')
         self.sends.append(message)
         if self.mode == 'after': raise SendUncertain('no confirmation')
         if self.mode == 'cancel_after': raise BrowserInterrupted('stopped after enter')
@@ -61,6 +62,7 @@ def fake_browser(monkeypatch):
     FakeBrowser.mode = 'success'
     FakeBrowser.conversations = []
     monkeypatch.setattr('douyinfire.tasks.DouyinBrowser', FakeBrowser)
+    monkeypatch.setattr('douyinfire.tasks._sender_for', lambda browser, **kwargs: browser)
 
 
 def test_only_confirmed_records_success_and_uses_custom_message(config):
@@ -73,7 +75,7 @@ def test_only_confirmed_records_success_and_uses_custom_message(config):
 
 @pytest.mark.parametrize('mode,status,sends', [
     ('before','failed',0), ('after','uncertain',1), ('missing_evidence','uncertain',1),
-    ('cancel_before','cancelled',0), ('cancel_after','uncertain',1),
+    ('cancel_before','cancelled',0), ('cancel_after','uncertain',1), ('rejected','failed',0),
 ])
 def test_failures_respect_dispatch_boundary(config, mode, status, sends):
     FakeBrowser.mode = mode
@@ -129,6 +131,15 @@ def test_uncertain_stops_remaining_contacts(config):
     result = run_user(config, config.users[0])
     assert [r.status for r in result.results] == ['uncertain','cancelled']
     assert len(FakeBrowser.sends) == 1
+
+
+def test_platform_refusal_fails_one_contact_and_continues(config, monkeypatch):
+    monkeypatch.setattr('douyinfire.tasks._sleep_interruptible', lambda *args: True)
+    config.users[0].contacts.append(ContactConfig('second', 'https://www.douyin.com/user/second123', identity='second123'))
+    FakeBrowser.mode = 'rejected'
+    result = run_user(config, config.users[0])
+    assert [r.status for r in result.results] == ['failed', 'failed']
+    assert [r['status'] for r in Ledger(config.data_dir).history()] == ['failed', 'failed']
 
 
 def test_unbound_contact_is_never_sent(config):

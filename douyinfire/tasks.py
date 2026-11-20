@@ -10,9 +10,10 @@ from typing import Callable
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from .browser import BrowserError, BrowserInterrupted, DouyinBrowser, LoginRequired, SendUncertain
+from .browser import BrowserError, BrowserInterrupted, DouyinBrowser, LoginRequired, SendRejected, SendUncertain
 from .config import AppConfig, UserConfig, ensure_runtime_dirs
 from .identities import validate_contact_identity
+from .imapi import ImSender
 from .ledger import Ledger
 from .locking import FileLock
 
@@ -92,6 +93,12 @@ def _browser(config, user, run_id, *, mode='run', progress=None, should_stop=Non
         mode=mode, progress=progress, should_stop=should_stop,
         expected_account_id=user.identity if expected is None else expected,
     )
+
+
+def _sender_for(browser, *, progress=None, should_stop=None):
+    """Sends go straight to Douyin's IM endpoints with the profile's login; the
+    browser only supplies the cookies and, for video cards, the video details."""
+    return ImSender(browser, progress=progress, should_stop=should_stop)
 
 
 def login_user(config: AppConfig, user: UserConfig, wait_seconds: int | None = 180,
@@ -200,7 +207,7 @@ def run_all(config: AppConfig, progress=None, reset_progress=None, should_stop=N
 def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
              progress=None, reset_progress=None, should_stop=None, source='manual', video_url='',
              on_result=None) -> UserRunResult:
-    """One browser for the whole run; contacts are handled one after another in the web chat."""
+    """One login session for the whole run; contacts are sent one after another over the IM endpoints."""
     ensure_runtime_dirs(config)
     setup_logging(config)
     run_id = run_id or uuid4().hex
@@ -230,17 +237,20 @@ def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
             if not contacts:
                 raise BrowserError('还没有开启任何会话。请在列表里打开要续火花的会话。')
             with _browser(config, user, run_id, progress=progress, should_stop=should_stop) as browser:
+                sender = _sender_for(browser, progress=progress, should_stop=should_stop)
                 if progress:
-                    progress('open_chat', 'running', '打开抖音私信')
-                identity = browser.verify_session()
+                    progress('open_chat', 'running', '连接抖音私信')
+                identity = sender.verify_session()
                 if identity['identity'] != user.identity:
                     raise LoginRequired('浏览器中的账号与已绑定账号不一致，请重新登录。')
-                ledger.account(user.id, 'ready', identity['identity'], identity.get('name', user.name))
+                if progress:
+                    progress('open_chat', 'done', '连接抖音私信')
+                ledger.account(user.id, 'ready', identity['identity'], identity.get('name') or user.name)
                 video = None
                 if video_url:
                     if progress:
-                        progress('open_video', 'running', '解析视频链接')
-                    video = browser.resolve_video(video_url)
+                        progress('open_video', 'running', '读取视频信息')
+                    video = sender.resolve_video(video_url)
                 for index, contact in enumerate(contacts):
                     if reset_progress:
                         reset_progress()
@@ -249,7 +259,7 @@ def run_user(config: AppConfig, user: UserConfig, run_id: str | None = None,
                         break
                     if progress:
                         progress('contact', 'running', contact.name, contact_id=contact.id, index=index + 1, total=len(contacts))
-                    result = emit(_send_contact(browser, config, user, contact, run_id, ledger, source=source,
+                    result = emit(_send_contact(sender, config, user, contact, run_id, ledger, source=source,
                                                 video_url=video_url, video=video))
                     if result.status == 'uncertain' and not result.skipped:
                         cancel_rest(contacts[index + 1:], 'cancelled', '有一条结果待核实，为安全起见本次停止后续发送')
@@ -326,7 +336,10 @@ def _send_contact(browser, config, user, contact, run_id, ledger, source='manual
             stored = {}
         if stored.get('status') == 'confirmed':
             return _result(contact, 'confirmed', '已发送，平台已确认', attempt_id=attempt_id)
-        if dispatched or isinstance(exc, SendUncertain) or stored.get('status') in {'dispatching', 'uncertain'}:
+        if isinstance(exc, SendRejected) and stored.get('status') in {'reserved', 'dispatching'}:
+            # The platform answered and refused it: definitely not delivered.
+            status = 'failed'
+        elif dispatched or isinstance(exc, SendUncertain) or stored.get('status') in {'dispatching', 'uncertain'}:
             status = 'uncertain'
         else:
             status = 'cancelled' if isinstance(exc, BrowserInterrupted) else 'failed'
