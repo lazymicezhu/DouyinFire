@@ -20,9 +20,23 @@ DOUYIN_URL = "https://www.douyin.com/jingxuan"
 # virtualized list and opens a conversation in place (observed 2026-11-20).
 CHAT_URL = "https://www.douyin.com/chat"
 PRE_SUBMIT_ATTEMPTS = 3
+# A /chat load that stalls rarely recovers on its own, while a fresh load usually
+# shows the list within ~15s (observed 2026-11-20); reload early instead of waiting.
+CHAT_ATTEMPTS = 4
+CHAT_READY_SECONDS = 30
 _PROFILE_HOSTS = frozenset({"www.douyin.com", "douyin.com"})
 _CONTACT_HOSTS = _PROFILE_HOSTS | {"v.douyin.com"}
 _IDENTITY = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
+# Requests that never need the Python navigation guard: Douyin's own pages (always
+# allowed) and its IM/CDN/telemetry hosts. Routing those through Python made the
+# IM SDK's hundreds of startup requests crawl (chat list took ~45s, observed
+# 2026-11-20). The regex is matched inside the browser driver, so excluded
+# requests never round-trip; any top-level jump is still caught by _check_navigation.
+_GUARDED_REQUESTS = re.compile(
+    r"^(?!https://(?:(?:www\.|v\.|imapi\.)?douyin\.com"
+    r"|[a-z0-9.-]+\.(?:douyinpic|douyinvod|douyinstatic|zijieapi|bytedance|byteimg|snssdk|amemv|pstatp|bytescm|ibytedtos|bytetos|bytegoofy)\.com"
+    r")(?::443)?[/?#])"
+)
 
 
 class BrowserError(RuntimeError):
@@ -650,6 +664,14 @@ class DouyinDOMAdapter:
         self._check_interrupted()
         box.press("Enter", timeout=1500)
 
+    def share_done(self, page: Any, index: int) -> bool:
+        # After a successful share the row's button turns into 捎句话 (observed 2026-11-20).
+        try:
+            texts = page.locator(f"[data-df-share='{int(index)}']").evaluate_all("els => els.map(e => (e.innerText || '').trim())")
+        except Exception:
+            return False
+        return isinstance(texts, list) and any(isinstance(t, str) and t and t != "分享" for t in texts)
+
     def trigger_share(self, page: Any, index: int) -> None:
         if page is not self._snapshot_page:
             raise BrowserError("分享准备状态已失效，已停止分享。")
@@ -725,6 +747,10 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
         self._contact_navigation = False
         self._blocked_navigation = False
         self._chat_account: dict[str, str] | None = None
+        # IM traffic seen by the page: the share panel silently drops clicks while
+        # the IM SDK is still syncing (observed 2026-11-20), so shares wait for it.
+        self._im_last_activity = 0.0
+        self._im_sends: list[tuple[float, int]] = []
 
     def __enter__(self) -> "DouyinBrowser":
         self.start()
@@ -756,10 +782,47 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             viewport={"width": 1440, "height": 1000},
             timeout=30_000,
         )
-        self.context.route("**/*", self._guard_navigation)
+        self.context.route(_GUARDED_REQUESTS, self._guard_navigation)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.page.set_default_timeout(1500)
         self.page.set_default_navigation_timeout(15_000)
+        self._watch_im(self.page)
+
+    def _watch_im(self, page: Any) -> None:
+        def on_request(request: Any) -> None:
+            try:
+                if urlsplit(request.url).hostname == "imapi.douyin.com":
+                    self._im_last_activity = time.monotonic()
+            except Exception:
+                pass
+
+        def on_response(response: Any) -> None:
+            try:
+                parts = urlsplit(response.url)
+                if parts.hostname == "imapi.douyin.com" and parts.path == "/v1/message/send":
+                    self._im_sends.append((time.monotonic(), int(response.status)))
+            except Exception:
+                pass
+
+        page.on("request", on_request)
+        page.on("response", on_response)
+
+    def _wait_im_idle(self, quiet: float = 4.0, minimum: float = 5.0, limit: float = 50.0) -> None:
+        started = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now - started >= limit:
+                logging.info("IM traffic did not settle within %ss; continuing", limit)
+                return
+            if now - started >= minimum and now - self._im_last_activity >= quiet:
+                return
+            self._pause(0.5)
+
+    def _share_dispatched(self, page: Any, index: int, since: float) -> bool:
+        if any(at >= since and status == 200 for at, status in self._im_sends):
+            return True
+        done = getattr(self.adapter, "share_done", None)
+        return bool(done and done(page, index))
 
     def _guard_navigation(self, route: Any) -> None:
         request = route.request
@@ -838,7 +901,7 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             return self._chat_account
         self._chat_account = None
         last: BaseException | None = None
-        for attempt in range(PRE_SUBMIT_ATTEMPTS):
+        for attempt in range(CHAT_ATTEMPTS):
             self._contact_navigation = True
             self._blocked_navigation = False
             try:
@@ -855,8 +918,8 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
                     raise UnsupportedPage("抖音页面没有显示登录账号信息。")
                 account = _validated_identity(account, "账号")
                 self._check_account(account)
-                if not self._poll(lambda: self.adapter.chat_ready(page), 60, retry_unsupported=True):
-                    raise UnsupportedPage("抖音私信列表 60 秒内没有加载出来。")
+                if not self._poll(lambda: self.adapter.chat_ready(page), CHAT_READY_SECONDS, retry_unsupported=True):
+                    raise UnsupportedPage(f"抖音私信列表 {CHAT_READY_SECONDS} 秒内没有加载出来。")
                 self._check_navigation()
                 self._chat_account = account
                 return account
@@ -865,7 +928,7 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             except Exception as exc:
                 last = exc
                 logging.info("Chat page not ready (attempt %s): %s", attempt + 1, exc)
-                if attempt + 1 < PRE_SUBMIT_ATTEMPTS:
+                if attempt + 1 < CHAT_ATTEMPTS:
                     self._step_start("retry", f"私信页面未就绪，第 {attempt + 2} 次尝试")
         if isinstance(last, BrowserError):
             raise last
@@ -1036,27 +1099,11 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
                 if not self._poll(lambda: self.adapter.share_entry_ready(page), 40, retry_unsupported=True):
                     raise UnsupportedPage("视频页没有出现分享按钮。")
                 self._pause(1.5)
-                rows = None
-                for _ in range(3):
-                    self.adapter.open_share_panel(page)
-                    panel = self._poll(lambda: (lambda r: {"rows": r} if r is not None else None)(self.adapter.share_targets(page)), 8)
-                    if panel:
-                        rows = panel["rows"]
-                        break
-                    self.adapter.close_share_panel(page)
-                    self._pause(1)
-                if rows is None:
-                    raise UnsupportedPage("没有打开视频的分享面板。")
-                target = self._match_share(rows, kind, identity)
-                if target is None and contact.strip():
-                    self.adapter.search_share_target(page, contact.strip())
-                    target = self._poll(lambda: self._match_share(self.adapter.share_targets(page) or [], kind, identity), 12)
-                    if target is None:
-                        if self.adapter.share_search_empty(page):
-                            raise TargetMissing(f"分享面板搜不到「{contact}」。抖音只能把视频分享给互相关注的朋友或群聊。")
-                        raise TargetMissing(f"分享面板里找不到「{contact}」，已停止分享。")
-                if target is None:
-                    raise TargetMissing("分享面板里找不到这个会话，已停止分享。")
+                self._locate_share_target(page, contact, kind, identity)
+                # Opening the panel starts the IM sync; clicks made before it settles are dropped.
+                self._step_start("wait_im", contact)
+                self._wait_im_idle()
+                target = self._locate_share_target(page, contact, kind, identity)
                 return int(target["index"])
             except (BrowserInterrupted, LoginRequired, TargetMissing):
                 raise
@@ -1066,6 +1113,31 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
         if isinstance(last, BrowserError):
             raise last
         raise BrowserError(f"尚未触发分享：{last}")
+
+    def _locate_share_target(self, page: Any, contact: str, kind: str, identity: str) -> dict[str, Any]:
+        rows = self.adapter.share_targets(page)
+        if rows is None:
+            for _ in range(3):
+                self.adapter.open_share_panel(page)
+                panel = self._poll(lambda: (lambda r: {"rows": r} if r is not None else None)(self.adapter.share_targets(page)), 8)
+                if panel:
+                    rows = panel["rows"]
+                    break
+                self.adapter.close_share_panel(page)
+                self._pause(1)
+        if rows is None:
+            raise UnsupportedPage("没有打开视频的分享面板。")
+        target = self._match_share(rows, kind, identity)
+        if target is None and contact.strip():
+            self.adapter.search_share_target(page, contact.strip())
+            target = self._poll(lambda: self._match_share(self.adapter.share_targets(page) or [], kind, identity), 12)
+            if target is None:
+                if self.adapter.share_search_empty(page):
+                    raise TargetMissing(f"分享面板搜不到「{contact}」。抖音只能把视频分享给互相关注的朋友或群聊。")
+                raise TargetMissing(f"分享面板里找不到「{contact}」，已停止分享。")
+        if target is None:
+            raise TargetMissing("分享面板里找不到这个会话，已停止分享。")
+        return target
 
     def share_video(
         self,
@@ -1094,8 +1166,14 @@ class DouyinBrowser(AbstractContextManager["DouyinBrowser"]):
             if before_send is not None:
                 before_send()
             self._check_interrupted()
+            since = time.monotonic()
             self.adapter.trigger_share(page, index)
-            self._pause(2.5)
+            # Stay on the video page until the platform has actually sent the card;
+            # leaving early cancels a share that is still queued behind the IM sync.
+            if self._poll(lambda: self._share_dispatched(page, index, since), 25):
+                self._pause(1.5)
+            else:
+                logging.info("Share click for %s showed no send activity within 25s", contact)
             self._step_done("send", contact)
             self._step_start("confirm", contact)
             receipt = None

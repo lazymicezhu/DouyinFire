@@ -854,11 +854,11 @@ def test_open_chat_retries_transient_failure_with_fresh_navigation(browser):
     assert browser.page.visits == ["https://www.douyin.com/chat"] * 2
 
 
-def test_open_chat_gives_up_after_three_attempts(browser):
+def test_open_chat_gives_up_after_four_attempts(browser):
     browser.adapter.chat_ready = Mock(side_effect=RuntimeError("never ready"))
     with pytest.raises(BrowserError):
         browser.open_chat()
-    assert len(browser.page.visits) == 3
+    assert len(browser.page.visits) == 4
 
 
 def test_open_chat_reuses_verified_page_unless_forced(browser):
@@ -921,3 +921,54 @@ def test_transient_open_failure_is_retried_before_submission(browser):
     assert browser.adapter.events.count("open") == 2
     assert browser.adapter.events.count("send") == 1
     assert browser.page.visits == ["https://www.douyin.com/chat"] * 2
+
+
+def test_wait_im_idle_waits_until_im_traffic_is_quiet(browser):
+    clock = browser.page.clock
+    browser._im_last_activity = 0.0
+    # Traffic keeps arriving until t=8; the wait must outlast it by the quiet window.
+    original = browser.page.wait_for_timeout
+
+    def tick(ms):
+        original(ms)
+        if clock[0] <= 8:
+            browser._im_last_activity = clock[0]
+
+    browser.page.wait_for_timeout = tick
+    browser._wait_im_idle(quiet=4, minimum=5, limit=50)
+    assert 12 <= clock[0] < 13
+
+
+def test_wait_im_idle_gives_up_after_limit(browser):
+    clock = browser.page.clock
+    original = browser.page.wait_for_timeout
+
+    def tick(ms):
+        original(ms)
+        browser._im_last_activity = clock[0]
+
+    browser.page.wait_for_timeout = tick
+    browser._wait_im_idle(quiet=4, minimum=5, limit=20)
+    assert 20 <= clock[0] < 21
+
+
+def test_share_dispatched_needs_a_new_successful_send_or_changed_button(browser):
+    browser._im_sends = [(1.0, 200), (5.0, 500)]
+    assert not browser._share_dispatched(browser.page, 0, since=2.0)
+    browser._im_sends.append((6.0, 200))
+    assert browser._share_dispatched(browser.page, 0, since=2.0)
+    browser._im_sends = []
+    browser.adapter.share_done = lambda page, index: True
+    assert browser._share_dispatched(browser.page, 0, since=2.0)
+
+
+def test_navigation_guard_skips_douyin_and_cdn_traffic_only():
+    from douyinfire.browser import _GUARDED_REQUESTS as g
+    for url in ("https://www.douyin.com/chat", "https://imapi.douyin.com/v1/message/send?x=1",
+                "https://v26-weba.douyinvod.com/a/b", "https://p3.douyinpic.com/x.jpeg",
+                "https://mon.zijieapi.com/monitor", "https://douyin.com/", "https://www.douyin.com:443/video/1"):
+        assert not g.search(url), url
+    for url in ("https://evil.example/", "http://www.douyin.com/chat", "https://www.douyin.com.evil.example/",
+                "https://user@www.douyin.com/", "https://www.douyin.com:8443/", "https://xdouyin.com/",
+                "https://api.feelgood.cn/x", "https://douyinpic.com.evil.example/"):
+        assert g.search(url), url
