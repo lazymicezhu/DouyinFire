@@ -336,7 +336,7 @@ function line2(it,live,cur){
  if(live){const s=live.status;const cls=s==='confirmed'?'st-ok':s==='uncertain'?'st-warn':live.skipped||s==='cancelled'?'':'st-bad';
   const label=s==='confirmed'?'✓ 已发送':s==='uncertain'?'待核实':live.skipped?'已跳过':s==='cancelled'?'已取消':'未发送';
   return `<span class="${cls}">${label}</span>${live.reason&&s!=='confirmed'?' · '+esc(live.reason):''}`;}
- const parts=[];if(it.message)parts.push('专属：'+esc(it.message));if(it.time)parts.push(esc(it.time));if(!it.synced)parts.push('最近一次同步里没有出现');
+ const parts=[];if(it.message)parts.push('专属：'+esc(it.message));if(it.time)parts.push(esc(it.time));if(!it.synced&&S.conv?.synced_at)parts.push('最近一次同步里没有出现');
  return parts.join(' · ')||'&nbsp;';
 }
 function renderList(vis){
